@@ -145,7 +145,7 @@ Integration tests temporarily replace the owner profile and restore it on comple
 
 ## Current boundaries
 
-The implemented product covers the core job loop, portfolio CMS, Gmail classification, recruiter contacts, basic analytics/advice, and role-specific practice kits. The practice kits and career advice are deterministic helpers, not a live conversational interview coach. Full LinkedIn/Indeed saved-job access remains dependent on approved provider capabilities. Native mobile apps, email sending on your behalf, semantic embeddings, negotiated-offer tools, portfolio visitor analytics, and statistical outcome modeling are not part of this release. Job listings are refreshed when revisited; vanished postings are not automatically treated as withdrawn applications.
+The implemented product covers the Master CV studio (TipTap editor, education/projects/certs, URL clip, structured CV chat), public portfolio publish layer, CV-based job matching (keyword + Gemini fit), Gmail apply loop, recruiter contacts, basic analytics, and role-specific practice kits. Practice kits are deterministic helpers, not a live interview coach; CV chat only applies structured Master CV patches and never invents career facts. Full LinkedIn/Indeed saved-job access remains dependent on approved provider capabilities. Native mobile apps, embedding vector databases, negotiated-offer tools, portfolio visitor analytics, and statistical outcome modeling are not part of this release.
 
 See docs/architecture.md for the API, data flow, and deployment layout.
 

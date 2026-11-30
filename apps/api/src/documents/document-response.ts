@@ -30,7 +30,16 @@ export async function documentResponse(
                     text: line,
                     font: "Arial",
                     size: i === 0 ? 36 : 21,
-                    bold: i === 0 || ["SKILLS", "EXPERIENCE"].includes(line),
+                    bold:
+                      i === 0 ||
+                      [
+                        "SKILLS",
+                        "EXPERIENCE",
+                        "EDUCATION",
+                        "PROJECTS",
+                        "CERTIFICATIONS",
+                        "SUMMARY",
+                      ].includes(line),
                   }),
                 ],
               }),

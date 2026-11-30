@@ -4,10 +4,12 @@ import {
   emptyState,
   modes,
   matchJob,
+  matchAll,
   composeResume,
   canonicalUrl,
   fingerprint,
   applyTransition,
+  rankDiscoverJobs,
   type Job,
   type Profile,
   type Application,
@@ -348,3 +350,36 @@ test("junior titles rank below an otherwise identical senior position", () =>
       modes[0],
     ).score < 50,
   ));
+test("rankDiscoverJobs returns top remote matches and skips applied", () => {
+  const remote = matchAll(
+    { ...job, id: "r1", workplaceType: "remote", title: "Full Stack Engineer" },
+    profile,
+    modes,
+  );
+  const hybrid = matchAll(
+    {
+      ...job,
+      id: "h1",
+      workplaceType: "hybrid",
+      remote: true,
+      title: "Full Stack Engineer",
+    },
+    profile,
+    modes,
+  );
+  const applied = matchAll(
+    { ...job, id: "a1", workplaceType: "remote", title: "Full Stack Engineer" },
+    profile,
+    modes,
+  );
+  const ranked = rankDiscoverJobs([remote, hybrid, applied], {
+    modeId: modes[0].id,
+    workplace: "remote",
+    title: "Full Stack Engineer",
+    appliedJobIds: new Set(["a1"]),
+    limit: 10,
+  });
+  assert.ok(ranked.every((j) => j.id !== "a1"));
+  assert.ok(ranked.some((j) => j.id === "r1"));
+  assert.ok(ranked.some((j) => j.id === "h1"));
+});

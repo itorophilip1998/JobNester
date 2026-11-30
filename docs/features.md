@@ -10,63 +10,76 @@ Product contract for the single-owner Docker stack.
 - Singleton owner profile bound to the authorized Clerk user
 - Public portfolio/contact routes remain unauthenticated
 
-## B. Portfolio (one only)
+## B. Master CV (source of truth)
 
-- CV upload (PDF/DOCX/TXT) → Gemini-assisted draft with deterministic fallback
-- Edit identity, about, skills, experience, projects, certifications, resume, contact
-- Layouts: Studio and Editorial; accent, motion, hero, section order/visibility
+- TipTap Master CV studio: Identity, Summary, Experience, Education, Projects, Certifications, Skills, Portfolio look
+- CV upload (PDF/DOCX/TXT) → Gemini-assisted draft with deterministic fallback; hydrates the studio
+- Education section: school, degree, field, dates, location, highlights
+- Project URL clip (`POST /api/projects/clip`) fills title, description, image from Open Graph/meta
+- CV chat assistant (`POST /api/cv/chat` → `/v1/cv/chat`): structured patches only; never invents career facts
+- Export Master CV PDF (`GET /api/portfolio/master-cv`)
+- Saving Master CV syncs skills + experience into the matching profile and rematches jobs
+
+## C. Portfolio (one only)
+
+- Thin publish layer over Master CV + designer (Studio/Editorial, accent, motion, section order/visibility including education)
 - Private assets (local or S3); draft save; auth-only preview; publish/unpublish
-- Public `/portfolio` link; optional public approved CV; contact form → SMTP/Resend
+- Public `/portfolio` link with work, about, education, resume, certifications, contact
+- Optional public approved CV; contact form → SMTP/Resend
 
-## C. Profile, modes, settings
+## D. Profile, modes, settings
 
-- Master profile + evidence library with confirm-before-AI gate
+- Master profile + evidence library (kept in sync from Master CV)
 - Four editable career modes (titles, keywords, weights)
-- Daily target (20–500), scan schedule, AI budget
+- Daily target (10–500, Discover uses 10), scan schedule, AI budget
 - Greenhouse / Lever / Ashby sources; Gmail and LinkedIn connections
 
-## D. Jobs
+## E. Discover Jobs (resume-gated matcher)
 
-- Pull/scan (default UX: 20); official board collectors only
-- Dedupe, fit scoring, eligibility; job URL always; email only when published
-- Manual import; filters; save/hide/open; multi-select ≤20
+- Master Resume upload required before Search; saved to profile + Master CV and reused everywhere
+- Search composer: job title (default **Full Stack Engineer**), workplace (**Remote** / Hybrid / Onsite), large requirements chat prompt
+- `discovery.search` → optional board scan + `/v1/jobs/search-intent` + CV-fit ranking → **top 10** unapplied matches
+- Job cards show fit %, workplace, and employer **Apply** link; Apply opens the listing and marks Applied so the job never reappears in Discover
+- Collectors set `workplaceType`; keyword + Gemini CV-fit (`/v1/jobs/fit`) power ranking
+- Manual import still available from job detail flows; Save / Hide remain secondary actions
 
-## E. Applications and Gmail apply
+## F. Applications and Gmail apply
 
 - Stages: Saved → Applied → Interviewing → Assessment → Offer → Rejected → Withdrawn
 - Compose email (batch ≤20) via Gemini or templates; editable draft
 - Blank company email → show job link; paste recipient to send
 - Gmail send with PDF résumé + cover letter; send status + audit
 
-## F. Résumés / documents
+## G. Résumés / documents
 
-- Single/batch generation; immutable versions; ready gate
+- Single/batch job-tailored generation; immutable versions; ready gate
 - PDF/DOCX export (Playwright HTML→PDF with pdfkit fallback); TXT in demo
+- Standard Master CV export independent of job-tailored versions
 
-## G. Integrations
+## H. Integrations
 
 - Gmail OAuth (read + send); thread sync and manual job linking
 - LinkedIn OpenID: name + verified email only
 - Indeed: manual import only
 
-## H. Interview prep
+## I. Interview prep
 
 - Role kit (questions, coding, system design, outline); Gemini or fallback
 
-## I. Recruiters, inbox, inquiries
+## J. Recruiters, inbox, inquiries
 
 - Recruiter CRUD; Gmail inbox categories; portfolio inquiry list/delivery
 
-## J. AI (Python / Gemini)
+## K. AI (Python / Gemini)
 
-- `/health`, `/v1/resumes/generate`, `/v1/applications/compose`, `/v1/interviews/prepare`, `/v1/portfolio/from-cv`
+- `/health`, `/v1/resumes/generate`, `/v1/applications/compose`, `/v1/interviews/prepare`, `/v1/portfolio/from-cv`, `/v1/cv/chat`, `/v1/jobs/fit`, `/v1/jobs/search-intent`
 - Internal bearer token; budget ledger; never invent career claims
 
-## K. Demo vs live + ops
+## L. Demo vs live + ops
 
 - Demo when `NEXT_PUBLIC_API_URL` unset
 - `./start.sh` Docker stack: web, api, ai, worker, postgres, redis
 
 ## Out of scope
 
-Multi-user/multi-portfolio, LinkedIn/Indeed scraping, ATS auto-submit, guessing recruiter emails, Rust rewrite, conversational coach.
+Multi-user/multi-portfolio, LinkedIn/Indeed scraping, ATS auto-submit, guessing recruiter emails, Rust rewrite, free-form conversational career coaching (CV chat is limited to structured Master CV patches).

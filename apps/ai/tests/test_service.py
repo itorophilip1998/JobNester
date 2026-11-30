@@ -104,3 +104,55 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         body = response.json()
         self.assertEqual(body["provider"], "gemini")
         self.assertFalse(body["llmConfigured"])
+
+    async def test_cv_chat_patches_declared_email_only(self):
+        response = await self.client.post(
+            "/v1/cv/chat",
+            headers=self.headers,
+            json={
+                "cv": {"name": "Test", "email": "", "skills": []},
+                "message": "My email is owner@example.com",
+                "useAi": False,
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["patch"].get("email"), "owner@example.com")
+        self.assertEqual(body["method"], "rule")
+
+    async def test_job_fit_returns_score(self):
+        response = await self.client.post(
+            "/v1/jobs/fit",
+            headers=self.headers,
+            json={
+                "cvText": "TypeScript APIs and React interfaces for cloud products.",
+                "job": {
+                    "title": "Senior Engineer",
+                    "company": "Acme",
+                    "description": "TypeScript APIs React",
+                    "technologies": ["TypeScript"],
+                },
+                "useAi": False,
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertGreaterEqual(body["score"], 0)
+        self.assertLessEqual(body["score"], 100)
+        self.assertEqual(body["method"], "rule")
+
+    async def test_search_intent_parses_workplace(self):
+        response = await self.client.post(
+            "/v1/jobs/search-intent",
+            headers=self.headers,
+            json={
+                "prompt": "Looking for hybrid React roles, title: Staff Engineer",
+                "title": "Full Stack Engineer",
+                "workplace": "remote",
+                "useAi": False,
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["workplace"], "hybrid")
+        self.assertIn("Staff Engineer", body["title"])

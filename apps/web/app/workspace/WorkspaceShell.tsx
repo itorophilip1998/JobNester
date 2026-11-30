@@ -1,29 +1,20 @@
 "use client";
-import { PortfolioDesigner } from "../portfolio-designer";
 import { apiFetch, connectIntegration } from "../api-client";
+import { MasterCvStudio } from "../features/cv/MasterCvStudio";
+import { DiscoverJobs } from "../features/jobs/DiscoverJobs";
 import {
   useAppAuth,
   LoginControl,
   LogoutControl,
   AccountControl,
 } from "../auth-provider";
-import {
-  portfolioDefaults,
-  portfolioSections,
-  productLink,
-  type PortfolioSection,
-} from "@jobnester/core";
 import React, { useState, useEffect, useCallback } from "react";
 import {
-  LayoutDashboard,
   Compass,
   BriefcaseBusiness,
-  FileText,
   Mail,
   Users,
-  GraduationCap,
   Globe,
-  ChartNoAxesCombined,
   Settings,
   Search,
   Bell,
@@ -96,29 +87,15 @@ const pageRoutes: Record<string, string> = {
   Applications: "/applications",
   Settings: "/settings",
   Portfolio: "/portfolio/edit",
-  Overview: "/",
 };
-const navGroups = [
-  {
-    label: "MAIN",
-    items: [
-      ["Discover Jobs", Compass],
-      ["Applications", BriefcaseBusiness],
-      ["Portfolio", Globe],
-      ["Resume Studio", FileText],
-    ],
-  },
-  {
-    label: "WORKSPACE",
-    items: [
-      ["Overview", LayoutDashboard],
-      ["Recruitment Inbox", Mail],
-      ["Recruiters", Users],
-      ["Interview Prep", GraduationCap],
-      ["Analytics", ChartNoAxesCombined],
-    ],
-  },
-] as { label: string; items: [string, LucideIcon][] }[];
+const navItems: [string, LucideIcon][] = [
+  ["Discover Jobs", Compass],
+  ["Portfolio", Globe],
+  ["Recruiter", Users],
+  ["Inbox", Mail],
+  ["Applications", BriefcaseBusiness],
+  ["Settings", Settings],
+];
 const initials = (name: string) =>
   name
     .split(" ")
@@ -390,7 +367,7 @@ export default function Workspace({
     action: string,
     data: any = {},
     success?: string,
-  ): Promise<boolean> {
+  ): Promise<any> {
     setBusy(true);
     try {
       if (DEMO) {
@@ -398,22 +375,47 @@ export default function Workspace({
         stateRef.current = next;
         localStorage.setItem(storageKey, JSON.stringify(next));
         setS(next);
-      } else {
-        const r = await apiFetch(`${API}/api/actions/${action}`, {
-          method: "POST",
-          credentials: "include",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(data),
-        });
-        const body = await r.json();
-        if (!r.ok) throw Error(body.message || "Request failed");
-        await load();
+        if (success) notify(success);
+        if (action === "discovery.search") {
+          return {
+            ok: true,
+            pending: true,
+            taskId: "demo-scan",
+            title: data.title || "Full Stack Engineer",
+            workplace: data.workplace || "remote",
+            jobIds: [],
+          };
+        }
+        if (action === "discovery.rank") {
+          const { rankDiscoverJobs } = await import("@jobnester/core");
+          const applied = new Set(
+            next.applications.filter((a) => a.appliedAt).map((a) => a.jobId),
+          );
+          const ranked = rankDiscoverJobs(next.jobs, {
+            modeId: data.modeId || next.modes[0]?.id || "fullstack",
+            workplace: data.workplace || "remote",
+            title: data.title || "Full Stack Engineer",
+            appliedJobIds: applied,
+            limit: 10,
+          });
+          return { ok: true, jobIds: ranked.map((j) => j.id) };
+        }
+        return { ok: true };
       }
+      const r = await apiFetch(`${API}/api/actions/${action}`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(data),
+      });
+      const body = await r.json();
+      if (!r.ok) throw Error(body.message || "Request failed");
+      await load();
       if (success) notify(success);
-      return true;
+      return body;
     } catch (e) {
       notify((e as Error).message);
-      return false;
+      return null;
     } finally {
       setBusy(false);
     }
@@ -430,10 +432,11 @@ export default function Workspace({
   const matches = (j: Job) =>
     j.matches[mode] || {
       score: 0,
-      eligibility: "Needs verification",
+      eligibility: "Needs verification" as const,
       reasons: [],
       gaps: [],
     };
+  const fitScore = (j: Job) => matches(j).cvFit?.score ?? matches(j).score;
   const jobs = s.jobs
     .filter(
       (j) => (filter === "Hidden jobs" ? j.hidden : !j.hidden) && j.active,
@@ -458,7 +461,7 @@ export default function Workspace({
         eligibility === "All eligibility" ||
         matches(j).eligibility === eligibility,
     )
-    .filter((j) => matches(j).score >= minScore)
+    .filter((j) => fitScore(j) >= minScore)
     .filter((j) => !remoteOnly || j.remote)
     .filter(
       (j) =>
@@ -466,7 +469,7 @@ export default function Workspace({
     )
     .filter((j) => !salaryMin || (!!j.salaryMin && j.salaryMin >= salaryMin))
     .filter((j) => employment === "All types" || j.employment === employment)
-    .sort((a, b) => matches(b).score - matches(a).score);
+    .sort((a, b) => fitScore(b) - fitScore(a));
   const submitted = s.applications.filter((a) => a.appliedAt);
   const interviews = s.applications.filter((a) =>
     ["Interviewing", "Assessment"].includes(a.stage),
@@ -533,7 +536,7 @@ export default function Workspace({
             </button>
             {!compact && (
               <Badge tone="purple">
-                {m.score >= 80 ? "Strong match" : "Review fit"}
+                {fitScore(j) >= 80 ? "Strong CV fit" : "Review fit"}
               </Badge>
             )}
           </div>
@@ -553,6 +556,9 @@ export default function Workspace({
             ))}
             {!compact && <span className="salary-tag">{j.salary}</span>}
           </div>
+          {!compact && m.cvFit?.reasons?.[0] && (
+            <p className="cv-fit-reason">{m.cvFit.reasons[0]}</p>
+          )}
           <div className="job-bottom">
             <span
               className={`eligibility-dot ${m.eligibility === "Eligible" ? "green" : m.eligibility === "Ineligible" ? "red" : "amber"}`}
@@ -566,10 +572,10 @@ export default function Workspace({
         <div className="job-right">
           <div className="match-score">
             <span>
-              {m.score}
+              {fitScore(j)}
               <small>%</small>
             </span>
-            <small>skill match</small>
+            <small>{m.cvFit ? "CV fit" : "skill match"}</small>
           </div>
           <button
             className={`icon-btn save-btn ${a ? "saved" : ""}`}
@@ -638,7 +644,7 @@ export default function Workspace({
           className="brand"
           onClick={(e) => {
             e.preventDefault();
-            go("Overview");
+            go("Discover Jobs");
           }}
         >
           <span className="brand-mark">
@@ -662,60 +668,29 @@ export default function Workspace({
           <ChevronDown size={14} />
         </button>
         <nav aria-label="Main navigation">
-          {navGroups.map((group) => (
-            <div className="nav-group" key={group.label}>
-              <p>{group.label}</p>
-              {group.items.map(([label, Icon]) => (
-                <button
-                  key={label}
-                  className={`nav-item ${page === label ? "active" : ""}`}
-                  onClick={() => go(label)}
-                >
-                  <Icon size={18} />
-                  <span>{label}</span>
-                  {label === "Discover Jobs" && s.jobs.length > 0 && (
-                    <small>{s.jobs.filter((j) => !j.hidden).length}</small>
-                  )}
-                  {label === "Recruitment Inbox" && s.threads.length > 0 && (
-                    <i />
-                  )}
-                </button>
-              ))}
-            </div>
-          ))}
+          <div className="nav-group">
+            {navItems.map(([label, Icon]) => (
+              <button
+                key={label}
+                className={`nav-item ${page === label ? "active" : ""}`}
+                onClick={() => go(label)}
+              >
+                <Icon size={18} />
+                <span>{label}</span>
+                {label === "Discover Jobs" && s.jobs.length > 0 && (
+                  <small>{s.jobs.filter((j) => !j.hidden).length}</small>
+                )}
+                {label === "Inbox" && s.threads.length > 0 && <i />}
+              </button>
+            ))}
+          </div>
         </nav>
         <div className="sidebar-footer">
-          <div className="career-card">
-            <span className="career-spark">
-              <Sparkles size={17} />
-            </span>
-            <h4>Your next chapter awaits.</h4>
-            <p>
-              A little progress, every day.
-              <br />
-              You&apos;ve got this.
-            </p>
-            <button
-              onClick={() => {
-                go("Discover Jobs");
-              }}
-              className="text-button"
-            >
-              Find your next role <ArrowUpRight size={14} />
-            </button>
-          </div>
-          <button
-            className={`nav-item ${page === "Settings" ? "active" : ""}`}
-            onClick={() => go("Settings")}
-          >
-            <Settings size={18} />
-            Settings
-          </button>
           <button className="user-profile" onClick={() => setModal("profile")}>
             <span className="avatar">{initials(s.profile.name) || "ME"}</span>
             <span>
               {s.profile.name || "Your profile"}
-              <small>Personal account</small>
+              <small>Open profile</small>
             </span>
             <MoreHorizontal size={18} />
           </button>
@@ -797,499 +772,19 @@ export default function Workspace({
               </button>
             )}
           </div>
-          {page === "Overview" && (
-            <>
-              <div className="page-title">
-                <div className="eyebrow">
-                  <span className="status-dot" />
-                  YOUR CAREER, IN MOTION
-                </div>
-                <h1>
-                  Your next chapter starts here
-                  <span className="heading-dot">.</span>
-                </h1>
-                <p>
-                  Welcome back, {s.profile.name.split(" ")[0] || "there"}.
-                  Let&apos;s turn the right opportunities into your next big
-                  move.
-                </p>
-                <div className="title-actions">
-                  <Button secondary onClick={() => setModal("import")}>
-                    <Plus size={16} />
-                    Add job
-                  </Button>
-                  <Button
-                    onClick={() =>
-                      act(
-                        "scan",
-                        {},
-                        "Scan queued. We’ll update your workspace as jobs arrive.",
-                      )
-                    }
-                    disabled={busy}
-                  >
-                    <ScanLine size={16} />
-                    Scan for jobs
-                  </Button>
-                </div>
-              </div>
-              <section className="daily-banner">
-                <div className="banner-art">
-                  <ScanLine size={30} />
-                  <span className="orbit one" />
-                  <span className="orbit two" />
-                </div>
-                <div>
-                  <div className="banner-kicker">
-                    <span />
-                    YOUR SEARCH, WORKING FOR YOU
-                  </div>
-                  <h2>Great opportunities. Less searching.</h2>
-                  <p>
-                    Four career modes. One focused search. Find roles that fit
-                    where you want to go.
-                  </p>
-                  <div className="banner-tags">
-                    <span>
-                      <Check size={12} />
-                      Smarter matching
-                    </span>
-                    <span>
-                      <Check size={12} />
-                      No duplicate applications
-                    </span>
-                    <span>
-                      <Check size={12} />
-                      Your experience, tailored
-                    </span>
-                  </div>
-                </div>
-                <button onClick={() => go("Discover Jobs")}>
-                  Explore matches <ArrowRight size={16} />
-                </button>
-                <div className="banner-grid" />
-              </section>
-              <div className="stats-grid">
-                {[
-                  [
-                    Compass,
-                    "Jobs discovered",
-                    s.jobs.length,
-                    "Across your career modes",
-                    "purple",
-                  ],
-                  [
-                    Send,
-                    "Applications sent",
-                    submitted.length,
-                    "Confirmed submissions",
-                    "blue",
-                  ],
-                  [
-                    Users,
-                    "In the interview loop",
-                    interviews.length,
-                    "Conversations moving forward",
-                    "amber",
-                  ],
-                  [
-                    CheckCircle2,
-                    "Offers received",
-                    offers.length,
-                    "Your next chapter, closer",
-                    "green",
-                  ],
-                ].map(([Icon, label, value, caption, color]) => {
-                  const I = Icon as LucideIcon;
-                  return (
-                    <div className="stat-card" key={label as string}>
-                      <div className="stat-top">
-                        <span>{label as string}</span>
-                        <span className={`stat-icon ${color}`}>
-                          <I size={17} />
-                        </span>
-                      </div>
-                      <div className="stat-value">
-                        {value as number}
-                        <span className="stat-mini-line">
-                          {Array.from({ length: 9 }, (_, i) => (
-                            <i
-                              key={i}
-                              style={{
-                                height: `${[5, 10, 8, 15, 12, 18, 15, 23, 27][i]}px`,
-                              }}
-                            />
-                          ))}
-                        </span>
-                      </div>
-                      <p>{caption as string}</p>
-                    </div>
-                  );
-                })}
-              </div>
-              <div className="overview-columns">
-                <section className="panel recommendations">
-                  <div className="panel-header">
-                    <div>
-                      <h2>
-                        Picked for your next move <Sparkles size={16} />
-                      </h2>
-                      <p>
-                        Ranked against your experience. Ready for a closer look.
-                      </p>
-                    </div>
-                    <button
-                      className="text-button muted-link"
-                      onClick={() => go("Discover Jobs")}
-                    >
-                      View all jobs <ArrowUpRight size={14} />
-                    </button>
-                  </div>
-                  <div className="mode-tabs">
-                    {s.modes.map((m) => (
-                      <button
-                        key={m.id}
-                        className={mode === m.id ? "selected" : ""}
-                        onClick={() => setMode(m.id)}
-                      >
-                        {m.short}
-                      </button>
-                    ))}
-                  </div>
-                  {!s.profile.country && (
-                    <button
-                      className="eligibility-notice"
-                      onClick={() => setModal("profile")}
-                    >
-                      <MapPin size={13} />
-                      <span>
-                        Set your work country to verify job eligibility
-                      </span>
-                      <ArrowRight size={13} />
-                    </button>
-                  )}
-                  {jobs.length ? (
-                    jobs.slice(0, 4).map((j) => jobCard(j, true))
-                  ) : (
-                    <Empty
-                      title="Your next opportunity is out there"
-                      description="Add an employer source in Settings and run your first scan."
-                      action={
-                        <Button small onClick={() => go("Settings")}>
-                          Set up discovery
-                        </Button>
-                      }
-                    />
-                  )}
-                  <button
-                    className="panel-footer"
-                    onClick={() => go("Discover Jobs")}
-                  >
-                    Explore all opportunities <ArrowRight size={14} />
-                  </button>
-                </section>
-                <div className="right-column">
-                  <section className="panel pipeline-panel">
-                    <div className="panel-header">
-                      <h2>Application pipeline</h2>
-                      <button
-                        className="icon-btn"
-                        aria-label="View applications"
-                        onClick={() => go("Applications")}
-                      >
-                        <ArrowUpRight size={16} />
-                      </button>
-                    </div>
-                    <div className="donut-wrap">
-                      <div
-                        className="donut"
-                        style={{ background: pipelineGradient(s.applications) }}
-                      >
-                        <div>
-                          <strong>{s.applications.length}</strong>
-                          <span>Total applications</span>
-                        </div>
-                      </div>
-                    </div>
-                    <div className="pipeline-legend">
-                      {[
-                        ["Saved", "#a78bfa"],
-                        ["Applied", "#6688ed"],
-                        ["Interviewing", "#edb35a"],
-                        ["Assessment", "#e48cb6"],
-                        ["Offer", "#57bca0"],
-                      ].map(([stage, color]) => (
-                        <button key={stage} onClick={() => go("Applications")}>
-                          <span>
-                            <i style={{ background: color }} />
-                            {stage}
-                          </span>
-                          <b>
-                            {
-                              s.applications.filter((a) => a.stage === stage)
-                                .length
-                            }
-                          </b>
-                        </button>
-                      ))}
-                    </div>
-                  </section>
-                  <section className="focus-card">
-                    <span className="focus-icon">
-                      <Sparkles size={19} />
-                    </span>
-                    <span className="eyebrow">
-                      A LITTLE FOCUS GOES A LONG WAY
-                    </span>
-                    <h3>Quality beats quantity.</h3>
-                    <p>
-                      Start with a few strong matches. Tailor your story, then
-                      make your move.
-                    </p>
-                    <button
-                      className="text-button"
-                      onClick={() => go("Resume Studio")}
-                    >
-                      Open Resume Studio <ArrowRight size={14} />
-                    </button>
-                  </section>
-                </div>
-              </div>
-              <div className="workspace-foot">
-                <span>
-                  <ShieldCheck size={13} />
-                  Your career data stays private.
-                </span>
-                <span>
-                  Built for your next big move{" "}
-                  <span className="purple-text">✦</span>
-                </span>
-              </div>
-            </>
-          )}
           {page === "Discover Jobs" && (
-            <>
-              <PageTitle
-                eyebrow="FIND YOUR FIT"
-                title="An opportunity worth your time."
-                description="A focused shortlist, ranked against your real experience."
-                action={
-                  <>
-                    <Button secondary onClick={() => setModal("import")}>
-                      <Plus size={15} />
-                      Import job
-                    </Button>
-                    <Button
-                      secondary
-                      disabled={busy || !selectedJobs.length}
-                      onClick={() =>
-                        act(
-                          "application.compose",
-                          {
-                            jobIds: selectedJobs.slice(0, 20),
-                            modeId: mode,
-                          },
-                          `Composing emails for ${Math.min(selectedJobs.length, 20)} jobs`,
-                        )
-                      }
-                    >
-                      <Send size={15} />
-                      Generate emails ({Math.min(selectedJobs.length, 20)})
-                    </Button>
-                    <Button
-                      onClick={() => act("scan", {}, "Pulling up to 20 jobs")}
-                      disabled={busy}
-                    >
-                      <ScanLine size={16} />
-                      Pull 20 jobs
-                    </Button>
-                  </>
-                }
-              />
-              <div className="mode-selector">
-                {s.modes.map((m, i) => {
-                  const I = [Code2, Cloud, BrainCircuit, Layers][i];
-                  return (
-                    <button
-                      key={m.id}
-                      className={mode === m.id ? "selected" : ""}
-                      onClick={() => setMode(m.id)}
-                    >
-                      <I size={18} />
-                      <span>{m.name}</span>
-                      {mode === m.id && <CheckCircle2 size={15} />}
-                    </button>
-                  );
-                })}
-              </div>
-              <div className="toolbar">
-                <div className="search-input">
-                  <Search size={17} />
-                  <input
-                    aria-label="Search jobs"
-                    placeholder="Search by role, company, or technology…"
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                  />
-                  {query && (
-                    <button
-                      className="icon-btn"
-                      onClick={() => setQuery("")}
-                      aria-label="Clear search"
-                    >
-                      <X size={14} />
-                    </button>
-                  )}
-                </div>
-                <select
-                  aria-label="Job list"
-                  value={filter}
-                  onChange={(e) => setFilter(e.target.value)}
-                >
-                  <option>All jobs</option>
-                  <option>Saved jobs</option>
-                  <option>Unapplied</option>
-                  <option>Hidden jobs</option>
-                </select>
-                <Button secondary onClick={() => setShowFilters(!showFilters)}>
-                  <SlidersHorizontal size={15} />
-                  Filters
-                </Button>
-              </div>
-              {showFilters && (
-                <div className="filter-panel">
-                  <Field label="Eligibility">
-                    <select
-                      value={eligibility}
-                      onChange={(e) => setEligibility(e.target.value)}
-                    >
-                      {[
-                        "All eligibility",
-                        "Eligible",
-                        "Needs verification",
-                        "Ineligible",
-                      ].map((x) => (
-                        <option key={x}>{x}</option>
-                      ))}
-                    </select>
-                  </Field>
-                  <Field label={`Minimum skill match: ${minScore}%`}>
-                    <input
-                      type="range"
-                      min="0"
-                      max="100"
-                      step="5"
-                      value={minScore}
-                      onChange={(e) => setMinScore(+e.target.value)}
-                    />
-                  </Field>
-                  <Field label="Company">
-                    <input
-                      value={company}
-                      onChange={(e) => setCompany(e.target.value)}
-                      placeholder="Any employer"
-                    />
-                  </Field>
-                  <Field label="Minimum annual salary (USD)">
-                    <input
-                      type="number"
-                      min="0"
-                      value={salaryMin || ""}
-                      onChange={(e) => setSalaryMin(+e.target.value)}
-                    />
-                  </Field>
-                  <Field label="Employment">
-                    <select
-                      value={employment}
-                      onChange={(e) => setEmployment(e.target.value)}
-                    >
-                      {[
-                        "All types",
-                        "Full-time",
-                        "Contract",
-                        "Part-time",
-                        "Not specified",
-                      ].map((x) => (
-                        <option key={x}>{x}</option>
-                      ))}
-                    </select>
-                  </Field>
-                  <label className="checkbox">
-                    <input
-                      type="checkbox"
-                      checked={remoteOnly}
-                      onChange={(e) => setRemoteOnly(e.target.checked)}
-                    />
-                    Remote only
-                  </label>
-                  <button
-                    className="text-button"
-                    onClick={() => {
-                      setEligibility("All eligibility");
-                      setMinScore(0);
-                      setRemoteOnly(false);
-                      setCompany("");
-                      setSalaryMin(0);
-                      setEmployment("All types");
-                    }}
-                  >
-                    Clear filters
-                  </button>
-                </div>
-              )}
-              <div className="results-heading">
-                <span>
-                  <b>{jobs.length}</b> opportunities{" "}
-                  <span className="muted">· {activeMode?.short}</span>
-                </span>
-                <span>
-                  <ArrowDownIcon />
-                  Best skill match first
-                </span>
-              </div>
-              {selectedJobs.length > 0 && (
-                <div className="bulk-bar">
-                  <span>{selectedJobs.length} selected</span>
-                  <Button
-                    small
-                    onClick={async () => {
-                      if (
-                        await act(
-                          "resume.batch",
-                          { jobIds: selectedJobs, modeId: mode },
-                          DEMO
-                            ? "Selected CVs generated — review in Resume Studio"
-                            : "Selected CVs queued",
-                        )
-                      ) {
-                        setSelectedJobs([]);
-                        go("Resume Studio");
-                      }
-                    }}
-                    disabled={busy}
-                  >
-                    <Sparkles size={14} />
-                    Tailor selected CVs
-                  </Button>
-                  <button
-                    className="text-button"
-                    onClick={() => setSelectedJobs([])}
-                  >
-                    Clear
-                  </button>
-                </div>
-              )}
-              <section className="panel job-list">
-                {jobs.length ? (
-                  jobs.map((j) => jobCard(j))
-                ) : (
-                  <Empty
-                    title="No jobs match these filters"
-                    description="Try fewer filters, import a job, or add more employer sources."
-                  />
-                )}
-              </section>
-            </>
+            <DiscoverJobs
+              s={s}
+              modeId={mode}
+              busy={busy}
+              notify={notify}
+              act={act}
+              onReload={load}
+              onOpenJob={(j) => {
+                setSelected(j);
+                setModal("job");
+              }}
+            />
           )}
           {page === "Applications" && (
             <>
@@ -1455,108 +950,7 @@ export default function Workspace({
               )}
             </>
           )}
-          {page === "Resume Studio" && (
-            <>
-              <PageTitle
-                eyebrow="YOUR EXPERIENCE. YOUR STORY."
-                title="The right words. All true."
-                description="Build tailored, ATS-friendly documents from experience you’ve reviewed."
-                action={
-                  <Button onClick={() => setModal("profile")}>
-                    <Upload size={15} />
-                    Manage master CV
-                  </Button>
-                }
-              />
-              <div className="studio-banner panel">
-                <div className="studio-icon">
-                  <FileText size={26} />
-                </div>
-                <div>
-                  <h3>
-                    {s.profile.name
-                      ? s.profile.name + " — Master profile"
-                      : "Start with your professional history"}
-                  </h3>
-                  <p>
-                    {s.profile.evidence.length} verified experience records ·{" "}
-                    {s.profile.skills.length} skills ·{" "}
-                    {s.profile.confirmed
-                      ? "Reviewed and confirmed"
-                      : "Review required"}
-                  </p>
-                </div>
-                <Button secondary onClick={() => setModal("profile")}>
-                  Review experience <ArrowUpRight size={14} />
-                </Button>
-              </div>
-              <div className="section-heading">
-                <h2>Your tailored documents</h2>
-                <Badge>{s.resumes.length} versions</Badge>
-              </div>
-              {s.resumes.length ? (
-                <div className="resume-grid">
-                  {s.resumes.map((r) => {
-                    const j = s.jobs.find((j) => j.id === r.jobId);
-                    return (
-                      <button
-                        className="resume-card panel"
-                        key={r.id}
-                        onClick={() => {
-                          setSelectedResume(r);
-                          setModal("resume");
-                        }}
-                      >
-                        <div className="resume-paper">
-                          <div />
-                          <div />
-                          <div />
-                          <div />
-                          <div />
-                          <div />
-                        </div>
-                        <div className="resume-card-body">
-                          <Badge tone={r.ready ? "green" : "amber"}>
-                            {r.ready ? "Reviewed" : "Needs review"}
-                          </Badge>
-                          <h3>{r.name}</h3>
-                          <p>{j?.title}</p>
-                          <small>
-                            {new Date(r.createdAt).toLocaleDateString()} · CV +
-                            Cover letter
-                          </small>
-                        </div>
-                        <ArrowUpRight size={17} />
-                      </button>
-                    );
-                  })}
-                </div>
-              ) : (
-                <Empty
-                  icon={FileText}
-                  title="Make your experience relevant."
-                  description="Choose an opportunity, then tailor a CV and cover letter using your verified background."
-                  action={
-                    <Button onClick={() => go("Discover Jobs")}>
-                      <Sparkles size={15} />
-                      Find a job to tailor for
-                    </Button>
-                  }
-                />
-              )}
-              <div className="trust-note">
-                <ShieldCheck size={18} />
-                <div>
-                  <strong>A stronger story. Never an invented one.</strong>
-                  <p>
-                    CVs reorder your reviewed skills and experience. They do not
-                    invent employers, metrics, dates, or qualifications.
-                  </p>
-                </div>
-              </div>
-            </>
-          )}
-          {page === "Recruitment Inbox" && (
+          {page === "Inbox" && (
             <>
               <PageTitle
                 eyebrow="KEEP THE CONVERSATION MOVING"
@@ -1665,7 +1059,7 @@ export default function Workspace({
               )}
             </>
           )}
-          {page === "Recruiters" && (
+          {page === "Recruiter" && (
             <>
               <PageTitle
                 eyebrow="GOOD RELATIONSHIPS OPEN DOORS"
@@ -1746,16 +1140,6 @@ export default function Workspace({
               )}
             </>
           )}
-          {page === "Interview Prep" && (
-            <>
-              <PageTitle
-                eyebrow="WALK IN PREPARED"
-                title="Practice with a purpose."
-                description="Prepare for the role, grounded in your own experience."
-              />
-              <InterviewPanel s={s} notify={notify} />
-            </>
-          )}
           {page === "Portfolio" && (
             <>
               <PageTitle
@@ -1776,7 +1160,7 @@ export default function Workspace({
                   </>
                 }
               />
-              <PortfolioEditor
+              <MasterCvStudio
                 portfolio={s.portfolio}
                 resumes={s.resumes}
                 contactRecipient={s.contactRecipient || ""}
@@ -1826,97 +1210,6 @@ export default function Workspace({
                   />
                 )}
               </section>
-            </>
-          )}
-          {page === "Analytics" && (
-            <>
-              <PageTitle
-                eyebrow="PROGRESS YOU CAN SEE"
-                title="A clearer view of your search."
-                description="Use real outcomes to decide where to focus next."
-              />
-              <div className="stats-grid">
-                {[
-                  ["Discovered", s.jobs.length],
-                  ["Submitted", submitted.length],
-                  [
-                    "Interview rate",
-                    `${submitted.length ? Math.round((interviews.length / submitted.length) * 100) : 0}%`,
-                  ],
-                  ["Offers", offers.length],
-                ].map(([l, v]) => (
-                  <div className="stat-card" key={l}>
-                    <span className="muted">{l}</span>
-                    <div className="stat-value">{v}</div>
-                  </div>
-                ))}
-              </div>
-              <div className="analytics-grid">
-                <section className="panel">
-                  <div className="panel-header">
-                    <h2>Applications by stage</h2>
-                  </div>
-                  <div className="bar-chart">
-                    {stages.map((stage) => (
-                      <div key={stage}>
-                        <span>{stage}</span>
-                        <div>
-                          <i
-                            style={{
-                              width: `${s.applications.length ? (s.applications.filter((a) => a.stage === stage).length / s.applications.length) * 100 : 0}%`,
-                            }}
-                          />
-                        </div>
-                        <b>
-                          {
-                            s.applications.filter((a) => a.stage === stage)
-                              .length
-                          }
-                        </b>
-                      </div>
-                    ))}
-                  </div>
-                </section>
-                <section className="panel">
-                  <div className="panel-header">
-                    <h2>Career advisor</h2>
-                    <Sparkles size={18} />
-                  </div>
-                  <div className="advisor-copy">
-                    <h3>
-                      {!s.profile.country
-                        ? "Start with eligibility."
-                        : submitted.length < 10
-                          ? "Build a meaningful sample."
-                          : "Review your conversion."}
-                    </h3>
-                    <p>
-                      {!s.profile.country
-                        ? "Set your work country before prioritizing applications. A strong technical match is useful only when the company can hire you."
-                        : submitted.length < 10
-                          ? "Focus on a small group of eligible, strong-fit roles. Tailor your CV, record submissions, and follow up thoughtfully."
-                          : "Compare interview outcomes with your targeting and CV evidence. Improve your positioning before increasing volume."}
-                    </p>
-                    <Button
-                      secondary
-                      onClick={() =>
-                        !s.profile.country
-                          ? setModal("profile")
-                          : go("Discover Jobs")
-                      }
-                    >
-                      Take the next step <ArrowRight size={14} />
-                    </Button>
-                  </div>
-                </section>
-              </div>
-              <div className="trust-note">
-                <Activity size={18} />
-                <p>
-                  Rates use confirmed submissions. Current stage counts are a
-                  snapshot, not historical conversion rates.
-                </p>
-              </div>
             </>
           )}
           {page === "Settings" && (
@@ -2135,12 +1428,12 @@ export default function Workspace({
                     "resume.generate",
                     { jobId: selected.id, modeId: mode },
                     DEMO
-                      ? "CV generated — review it in Resume Studio"
-                      : "Generation queued. Your documents will appear in Resume Studio.",
+                      ? "CV generated — review it under Applications"
+                      : "Generation queued. Your documents will appear under Applications.",
                   )
                 ) {
                   setModal(null);
-                  go("Resume Studio");
+                  go("Applications");
                 }
               }}
             >
@@ -2843,700 +2136,6 @@ function ResumePreview({
     </>
   );
 }
-function PortfolioEditor({
-  portfolio,
-  resumes,
-  onSave,
-  onPublish,
-  onUnpublish,
-  contactRecipient,
-  deliveryConfigured,
-  onContactSave,
-}: {
-  portfolio: Portfolio;
-  contactRecipient: string;
-  deliveryConfigured: boolean;
-  onContactSave: (email: string) => Promise<boolean>;
-  onPublish: () => Promise<boolean>;
-  onUnpublish: () => Promise<boolean>;
-  resumes: Resume[];
-  onSave: (p: Portfolio) => Promise<boolean>;
-}) {
-  const [p, setP] = useState(portfolioDefaults(structuredClone(portfolio)));
-  const [recipient, setRecipient] = useState(contactRecipient);
-  const [importStatus, setImportStatus] = useState("");
-  const [extracted, setExtracted] = useState("");
-  const [saving, setSaving] = useState(false);
-  async function save() {
-    setSaving(true);
-    try {
-      if (!(await onContactSave(recipient))) return false;
-      return await onSave(p);
-    } finally {
-      setSaving(false);
-    }
-  }
-  async function importCv(file: File) {
-    setImportStatus("Reading your CV and preparing an editable draft…");
-    try {
-      if (DEMO) {
-        if (!/\.txt$/i.test(file.name))
-          throw Error(
-            "Use a TXT CV in demo mode. PDF and DOCX import are available in the live app.",
-          );
-        const text = await file.text();
-        const fileUrl = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result));
-          reader.onerror = reject;
-          reader.readAsDataURL(file);
-        });
-        const lines = text
-          .split(/\n/)
-          .map((x) => x.trim())
-          .filter(Boolean);
-        setP((prev) => ({
-          ...prev,
-          name: lines[0] || prev.name,
-          headline: lines[1] || prev.headline,
-          bio: text.slice(0, 1000),
-          resume: { url: fileUrl, name: file.name },
-        }));
-        setExtracted(text);
-      } else {
-        const form = new FormData();
-        form.append("file", file);
-        const response = await apiFetch(`${API}/api/portfolio/from-cv`, {
-          method: "POST",
-          body: form,
-        });
-        const result = await response.json();
-        if (!response.ok)
-          throw Error(result.message || "Could not import this CV.");
-        const { reviewRequired, extractedText, ...fields } = result;
-        setExtracted(extractedText);
-        setP((prev) => ({ ...prev, ...fields }));
-      }
-      setImportStatus(
-        "Draft created. Review extracted details and complete missing fields before saving. Your public portfolio has not changed.",
-      );
-    } catch (error) {
-      setImportStatus((error as Error).message);
-    }
-  }
-
-  return (
-    <form
-      className="form-stack"
-      onSubmit={(e) => {
-        e.preventDefault();
-        void save();
-      }}
-    >
-      <section className="panel settings-section cv-portfolio-start">
-        <div className="panel-header">
-          <div>
-            <h2>Start with your CV</h2>
-            <p>
-              Generate one editable portfolio draft from your existing
-              experience.
-            </p>
-          </div>
-          <FileText size={22} />
-        </div>
-        <label className="upload-zone">
-          <Upload size={23} />
-          <div>
-            <strong>Upload CV & create portfolio</strong>
-            <p>PDF, DOCX, or TXT · up to 5 MB · always starts as a draft</p>
-          </div>
-          <input
-            type="file"
-            accept=".pdf,.docx,.txt"
-            aria-label="Create portfolio from CV"
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              if (file) void importCv(file);
-            }}
-          />
-        </label>
-        {importStatus && (
-          <p className="fine-print" role="status">
-            {importStatus}
-          </p>
-        )}
-        {extracted && (
-          <details>
-            <summary>Review extracted CV text</summary>
-            <pre className="cv-extracted">{extracted}</pre>
-          </details>
-        )}
-      </section>
-      <PortfolioDesigner value={p} onChange={setP} />
-      <section className="panel settings-section">
-        <div className="panel-header">
-          <div>
-            <h2>The introduction</h2>
-            <p>Make it clear what you do, and why it matters.</p>
-          </div>
-          <Badge tone={portfolio.published ? "green" : "amber"}>
-            {portfolio.published ? "Published · editing draft" : "Draft"}
-          </Badge>
-        </div>
-        <div className="form-grid">
-          <Field label="Display name">
-            <input
-              required
-              value={p.name}
-              onChange={(e) => setP({ ...p, name: e.target.value })}
-            />
-          </Field>
-          <Field label="Profile image URL">
-            <input
-              type="url"
-              value={p.avatar || ""}
-              onChange={(e) => setP({ ...p, avatar: e.target.value })}
-            />
-          </Field>
-          <MediaUpload
-            label="Upload profile image"
-            accept="image/png,image/jpeg,image/webp"
-            onUploaded={(url) => setP((prev) => ({ ...prev, avatar: url }))}
-          />
-          <Field label="Headline">
-            <input
-              required
-              value={p.headline}
-              onChange={(e) => setP({ ...p, headline: e.target.value })}
-            />
-          </Field>
-          <Field label="Public location / availability">
-            <input
-              value={p.location}
-              onChange={(e) => setP({ ...p, location: e.target.value })}
-            />
-          </Field>
-          <Field label="Public contact email (optional)">
-            <input
-              type="email"
-              value={p.email}
-              onChange={(e) => setP({ ...p, email: e.target.value })}
-            />
-          </Field>
-          <Field label="GitHub URL">
-            <input
-              type="url"
-              value={p.github}
-              onChange={(e) => setP({ ...p, github: e.target.value })}
-            />
-          </Field>
-          <Field label="Public CV">
-            <select
-              value={p.publicResumeId || ""}
-              onChange={(e) =>
-                setP({ ...p, publicResumeId: e.target.value || null })
-              }
-            >
-              <option value="">No public download</option>
-              {resumes
-                .filter((r) => r.ready)
-                .map((r) => (
-                  <option value={r.id} key={r.id}>
-                    {r.name}
-                  </option>
-                ))}
-            </select>
-          </Field>
-        </div>
-        <Field label="About you">
-          <textarea
-            rows={4}
-            value={p.bio}
-            onChange={(e) => setP({ ...p, bio: e.target.value })}
-          />
-        </Field>
-        <Field label="Public skills">
-          <input
-            value={p.skills.join(", ")}
-            onChange={(e) =>
-              setP({
-                ...p,
-                skills: e.target.value
-                  .split(",")
-                  .map((t) => t.trim())
-                  .filter(Boolean),
-              })
-            }
-          />
-        </Field>
-      </section>
-      <section className="panel settings-section">
-        <div className="panel-header">
-          <div>
-            <h2>Selected work</h2>
-            <p>Show the problem, your decisions, and the outcome.</p>
-          </div>
-          <Button
-            secondary
-            small
-            onClick={() =>
-              setP({
-                ...p,
-                projects: [
-                  ...p.projects,
-                  {
-                    id: crypto.randomUUID(),
-                    title: "",
-                    description: "",
-                    tags: [],
-                    url: "",
-                    image: "",
-                  },
-                ],
-              })
-            }
-          >
-            <Plus size={14} />
-            Add project
-          </Button>
-        </div>
-        {p.projects.map((project, i) => (
-          <div className="evidence-card" key={project.id}>
-            <div className="evidence-top">
-              <span>PROJECT {i + 1}</span>
-              <button
-                type="button"
-                className="icon-btn"
-                aria-label="Remove project"
-                onClick={() =>
-                  setP({
-                    ...p,
-                    projects: p.projects.filter((x) => x.id !== project.id),
-                  })
-                }
-              >
-                <Trash2 size={15} />
-              </button>
-            </div>
-            <div className="form-grid">
-              {(
-                ["title", "url", "repositoryUrl", "image", "video"] as const
-              ).map((k) => (
-                <Field
-                  label={
-                    k === "title"
-                      ? "Project name"
-                      : k === "url"
-                        ? "Live product URL"
-                        : k === "repositoryUrl"
-                          ? "GitHub / repository URL (fallback)"
-                          : k === "image"
-                            ? "Screenshot URL"
-                            : "Video URL (MP4)"
-                  }
-                  key={k}
-                >
-                  <input
-                    type={k === "title" ? "text" : "url"}
-                    required={k === "title"}
-                    value={project[k] || ""}
-                    onChange={(e) =>
-                      setP({
-                        ...p,
-                        projects: p.projects.map((x) =>
-                          x.id === project.id
-                            ? { ...x, [k]: e.target.value }
-                            : x,
-                        ),
-                      })
-                    }
-                  />
-                </Field>
-              ))}
-              <Field label="Technologies">
-                <input
-                  value={project.tags.join(", ")}
-                  onChange={(e) =>
-                    setP({
-                      ...p,
-                      projects: p.projects.map((x) =>
-                        x.id === project.id
-                          ? {
-                              ...x,
-                              tags: e.target.value
-                                .split(",")
-                                .map((s) => s.trim())
-                                .filter(Boolean),
-                            }
-                          : x,
-                      ),
-                    })
-                  }
-                />
-              </Field>
-            </div>
-            <div className="media-upload-row">
-              <MediaUpload
-                label="Upload screenshot"
-                accept="image/png,image/jpeg,image/webp"
-                onUploaded={(url) =>
-                  setP({
-                    ...p,
-                    projects: p.projects.map((x) =>
-                      x.id === project.id ? { ...x, image: url } : x,
-                    ),
-                  })
-                }
-              />
-              <MediaUpload
-                label="Upload video"
-                accept="video/mp4"
-                onUploaded={(url) =>
-                  setP({
-                    ...p,
-                    projects: p.projects.map((x) =>
-                      x.id === project.id ? { ...x, video: url } : x,
-                    ),
-                  })
-                }
-              />
-            </div>
-            <Field label="Case study">
-              <textarea
-                rows={4}
-                value={project.description}
-                onChange={(e) =>
-                  setP({
-                    ...p,
-                    projects: p.projects.map((x) =>
-                      x.id === project.id
-                        ? { ...x, description: e.target.value }
-                        : x,
-                    ),
-                  })
-                }
-              />
-            </Field>
-          </div>
-        ))}
-      </section>
-      <section className="panel settings-section">
-        <div className="panel-header">
-          <h2>Public experience</h2>
-          <Button
-            small
-            secondary
-            onClick={() =>
-              setP({
-                ...p,
-                experience: [
-                  ...p.experience,
-                  {
-                    id: crypto.randomUUID(),
-                    company: "",
-                    role: "",
-                    start: "",
-                    end: "",
-                    text: "",
-                  },
-                ],
-              })
-            }
-          >
-            <Plus size={14} />
-            Add experience
-          </Button>
-        </div>
-        {p.experience.map((x) => (
-          <div key={x.id} className="evidence-card">
-            <div className="form-grid">
-              {(["company", "role", "start", "end"] as const).map((k) => (
-                <Field key={k} label={k}>
-                  <input
-                    required
-                    value={x[k]}
-                    onChange={(e) =>
-                      setP({
-                        ...p,
-                        experience: p.experience.map((y) =>
-                          y.id === x.id ? { ...y, [k]: e.target.value } : y,
-                        ),
-                      })
-                    }
-                  />
-                </Field>
-              ))}
-            </div>
-            <Field label="Description">
-              <textarea
-                value={x.text}
-                onChange={(e) =>
-                  setP({
-                    ...p,
-                    experience: p.experience.map((y) =>
-                      y.id === x.id ? { ...y, text: e.target.value } : y,
-                    ),
-                  })
-                }
-              />
-            </Field>
-            <Button
-              small
-              secondary
-              onClick={() =>
-                setP({
-                  ...p,
-                  experience: p.experience.filter((y) => y.id !== x.id),
-                })
-              }
-            >
-              <Trash2 size={13} />
-              Remove
-            </Button>
-          </div>
-        ))}
-      </section>
-      <section className="panel settings-section">
-        <div className="panel-header">
-          <div>
-            <h2>Your résumé</h2>
-            <p>Include the CV that employers should download.</p>
-          </div>
-          <Download size={20} />
-        </div>
-        <Field label="Résumé URL">
-          <input
-            type="url"
-            value={p.resume?.url || ""}
-            onChange={(e) =>
-              setP({
-                ...p,
-                resume: {
-                  url: e.target.value,
-                  name: p.resume?.name || "Résumé",
-                },
-              })
-            }
-          />
-        </Field>
-        <MediaUpload
-          label="Upload résumé"
-          accept=".pdf,.docx,.txt"
-          onUploaded={(url) =>
-            setP((prev) => ({
-              ...prev,
-              resume: { url, name: "Professional résumé" },
-            }))
-          }
-        />
-        {p.resume?.url && (
-          <p className="fine-print">
-            Your résumé will be public only after publication. Remove the URL to
-            hide it.
-          </p>
-        )}
-      </section>
-      <section className="panel settings-section">
-        <div className="panel-header">
-          <div>
-            <h2>Certifications</h2>
-            <p>Credentials, certificates, and professional learning.</p>
-          </div>
-          <Button
-            secondary
-            small
-            onClick={() =>
-              setP({
-                ...p,
-                certifications: [
-                  ...(p.certifications || []),
-                  {
-                    id: crypto.randomUUID(),
-                    name: "",
-                    issuer: "",
-                    issuedAt: "",
-                    credentialUrl: "",
-                    image: "",
-                    description: "",
-                  },
-                ],
-              })
-            }
-          >
-            <Plus size={14} />
-            Add certification
-          </Button>
-        </div>
-        {(p.certifications || []).map((cert) => (
-          <div className="evidence-card" key={cert.id}>
-            <div className="evidence-top">
-              <span>CERTIFICATION</span>
-              <button
-                type="button"
-                className="icon-btn"
-                aria-label="Remove certification"
-                onClick={() =>
-                  setP({
-                    ...p,
-                    certifications: p.certifications?.filter(
-                      (x) => x.id !== cert.id,
-                    ),
-                  })
-                }
-              >
-                <Trash2 size={15} />
-              </button>
-            </div>
-            <div className="form-grid">
-              {(
-                [
-                  "name",
-                  "issuer",
-                  "issuedAt",
-                  "credentialUrl",
-                  "image",
-                ] as const
-              ).map((key) => (
-                <Field
-                  key={key}
-                  label={
-                    {
-                      name: "Certification name",
-                      issuer: "Issued by",
-                      issuedAt: "Date awarded",
-                      credentialUrl: "Credential URL",
-                      image: "Certificate image / PDF URL",
-                    }[key]
-                  }
-                >
-                  <input
-                    required={key === "name"}
-                    type={
-                      key === "credentialUrl" || key === "image"
-                        ? "url"
-                        : "text"
-                    }
-                    value={cert[key]}
-                    onChange={(e) =>
-                      setP({
-                        ...p,
-                        certifications: p.certifications?.map((x) =>
-                          x.id === cert.id
-                            ? { ...x, [key]: e.target.value }
-                            : x,
-                        ),
-                      })
-                    }
-                  />
-                </Field>
-              ))}
-            </div>
-            <Field label="Description">
-              <textarea
-                rows={2}
-                value={cert.description}
-                onChange={(e) =>
-                  setP({
-                    ...p,
-                    certifications: p.certifications?.map((x) =>
-                      x.id === cert.id
-                        ? { ...x, description: e.target.value }
-                        : x,
-                    ),
-                  })
-                }
-              />
-            </Field>
-            <MediaUpload
-              label="Upload certificate"
-              accept="image/png,image/jpeg,image/webp,application/pdf"
-              onUploaded={(url, mime) =>
-                setP((prev) => ({
-                  ...prev,
-                  certifications: prev.certifications?.map((x) =>
-                    x.id === cert.id
-                      ? {
-                          ...x,
-                          image: url,
-                          documentType:
-                            mime === "application/pdf" ? "pdf" : "image",
-                        }
-                      : x,
-                  ),
-                }))
-              }
-            />
-          </div>
-        ))}
-      </section>
-      <section className="panel settings-section">
-        <div className="panel-header">
-          <div>
-            <h2>Contact delivery</h2>
-            <p>Receive the complete inquiry directly in your personal inbox.</p>
-          </div>
-          <Mail size={20} />
-        </div>
-        <Field
-          label="Personal email — private destination"
-          hint="This destination is not exposed on the public portfolio."
-        >
-          <input
-            type="email"
-            value={recipient}
-            onChange={(e) => setRecipient(e.target.value)}
-            placeholder="you@example.com"
-          />
-        </Field>
-        <p className="fine-print">
-          {deliveryConfigured
-            ? "Email delivery is configured. Visitors can send inquiries through your public contact form."
-            : "Configure SMTP or Resend and a verified sender in Settings/environment to activate email delivery. In demo mode no email is sent."}
-        </p>
-      </section>
-      <div className="save-bar">
-        <span>
-          {portfolio.published
-            ? "Your published version stays live while you edit this draft."
-            : "Your portfolio is private until you publish."}
-        </span>
-        <div className="portfolio-save-actions">
-          <Button type="submit" disabled={saving}>
-            <Check size={15} />
-            Save portfolio draft
-          </Button>
-          <Button
-            secondary
-            disabled={saving}
-            onClick={async () => {
-              const tab = window.open("about:blank", "_blank");
-              if (await save()) {
-                if (tab) tab.location.href = "/portfolio/preview";
-              } else tab?.close();
-            }}
-          >
-            <Eye size={15} />
-            Preview draft
-          </Button>
-          <Button
-            disabled={saving}
-            onClick={async () => {
-              if (await save()) await onPublish();
-            }}
-          >
-            <Globe size={15} />
-            Publish portfolio
-          </Button>
-          {portfolio.published && (
-            <Button secondary onClick={onUnpublish}>
-              Unpublish
-            </Button>
-          )}
-        </div>
-      </div>
-    </form>
-  );
-}
 function SettingsPanel({
   s,
   act,
@@ -3580,7 +2179,7 @@ function SettingsPanel({
                     setSettings({ ...settings, dailyTarget: +e.target.value })
                   }
                 >
-                  {[100, 200, 250, 300, 400, 500].map((n) => (
+                  {[10, 20, 50, 100, 200, 250, 300, 400, 500].map((n) => (
                     <option key={n} value={n}>
                       {n} listings
                     </option>
@@ -3925,171 +2524,5 @@ function SettingsPanel({
     </div>
   );
 }
-function InterviewPanel({
-  s,
-  notify,
-}: {
-  s: AppState;
-  notify: (s: string) => void;
-}) {
-  const [jobId, setJobId] = useState(
-    s.applications[0]?.jobId || s.jobs[0]?.id || "",
-  );
-  const [answer, setAnswer] = useState("");
-  const [generated, setGenerated] = useState<{
-    questions: string[];
-    coding: string;
-    systemDesign: string;
-    answerOutline: string;
-  } | null>(null);
-  const j = s.jobs.find((x) => x.id === jobId);
-  return (
-    <>
-      <div className="panel settings-section">
-        <Field label="Prepare for a specific opportunity">
-          <select
-            value={jobId}
-            onChange={(e) => {
-              setJobId(e.target.value);
-              setGenerated(null);
-            }}
-          >
-            <option value="">Choose a role</option>
-            {s.jobs.map((j) => (
-              <option key={j.id} value={j.id}>
-                {j.company} — {j.title}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <Button
-          onClick={async () => {
-            if (!j) {
-              notify("Select a role first");
-              return;
-            }
-            if (DEMO) {
-              setGenerated({
-                questions: [
-                  `Walk through a project that relates to ${j.title}.`,
-                  `How have you used ${j.technologies[0] || "your core stack"} in production?`,
-                  "Describe a difficult engineering tradeoff and how you evaluated it.",
-                  "How do you work across timezones and communicate technical decisions?",
-                ],
-                coding: `Build a paginated API with input validation, clear error handling, and tests using ${j.technologies[0] || "your preferred language"}.`,
-                systemDesign: `Design a reliable job ingestion pipeline. Discuss deduplication, retries, storage, and monitoring. Relate your choices to the requirements at ${j.company}.`,
-                answerOutline:
-                  s.profile.evidence[0]?.text ||
-                  "Add verified experience to build an evidence-based answer outline.",
-              });
-            } else {
-              try {
-                const r = await apiFetch(`${API}/api/interview/${j.id}`, {
-                  credentials: "include",
-                });
-                if (!r.ok) throw Error("Could not prepare questions");
-                setGenerated(await r.json());
-              } catch (e) {
-                notify((e as Error).message);
-              }
-            }
-          }}
-        >
-          <Sparkles size={15} />
-          Prepare practice kit
-        </Button>
-      </div>
-      {generated && (
-        <div className="analytics-grid">
-          <section className="panel settings-section">
-            <h2>Conversation starters</h2>
-            {generated.questions.map((q, i) => (
-              <div className="practice-question" key={q}>
-                <span>0{i + 1}</span>
-                <p>{q}</p>
-              </div>
-            ))}
-            <h3>Evidence for your answer</h3>
-            <p className="muted">{generated.answerOutline}</p>
-          </section>
-          <section className="panel settings-section">
-            <h2>Technical practice</h2>
-            <Badge tone="purple">Coding</Badge>
-            <p className="practice-text">{generated.coding}</p>
-            <Badge tone="blue">System design</Badge>
-            <p className="practice-text">{generated.systemDesign}</p>
-            <Field label="Your practice notes">
-              <textarea
-                rows={6}
-                value={answer}
-                onChange={(e) => setAnswer(e.target.value)}
-                placeholder="Situation → Task → Action → Result"
-              />
-            </Field>
-            <p className="fine-print">
-              Practice notes stay in this view. Copy them before leaving.
-            </p>
-          </section>
-        </div>
-      )}
-    </>
-  );
-}
 export { PublicPortfolio } from "../portfolio-view";
 
-function MediaUpload({
-  label,
-  accept,
-  onUploaded,
-}: {
-  label: string;
-  accept: string;
-  onUploaded: (url: string, mime?: string) => void;
-}) {
-  const [status, setStatus] = useState("");
-  return (
-    <div className="media-upload">
-      <label className="btn secondary small">
-        <Upload size={13} />
-        {label}
-        <input
-          type="file"
-          accept={accept}
-          onChange={async (e) => {
-            const file = e.target.files?.[0];
-            if (!file) return;
-            if (DEMO) {
-              setStatus(
-                "Uploads require live API + S3. You can use a hosted media URL in demo.",
-              );
-              return;
-            }
-            if (file.size > 20 * 1024 * 1024) {
-              setStatus("Maximum upload size is 20 MB.");
-              return;
-            }
-            setStatus("Uploading…");
-            try {
-              const f = new FormData();
-              f.append("file", file);
-              const r = await apiFetch(`${API}/api/assets/upload`, {
-                method: "POST",
-                credentials: "include",
-                body: f,
-              });
-              const body = await r.json();
-              if (!r.ok) throw Error(body.message || "Upload failed");
-              onUploaded(body.url, body.mime);
-              setStatus(
-                "Uploaded. Save the draft, then publish to make this media public.",
-              );
-            } catch (error) {
-              setStatus((error as Error).message);
-            }
-          }}
-        />
-      </label>
-      {status && <small role="status">{status}</small>}
-    </div>
-  );
-}

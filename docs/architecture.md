@@ -4,11 +4,11 @@ See [features.md](./features.md) for the full product feature catalog.
 
 ## Components
 
-- **apps/web**: Next.js App Router. Feature folders under `app/features/*`, shell in `app/workspace/WorkspaceShell.tsx`, shared UI in `app/ui/primitives.tsx`. `NEXT_PUBLIC_API_URL` selects live API; absence selects the labeled demo.
-- **apps/api**: Modular NestJS REST API (Clerk owner login, Gmail send+read, LinkedIn OpenID, documents, portfolio, applications).
+- **apps/web**: Next.js App Router. Feature folders under `app/features/*` (Master CV studio in `features/cv`), shell in `app/workspace/WorkspaceShell.tsx`, shared UI in `app/ui/primitives.tsx`. TipTap powers rich Master CV fields. `NEXT_PUBLIC_API_URL` selects live API; absence selects the labeled demo.
+- **apps/api**: Modular NestJS REST API (Clerk owner login, Gmail send+read, LinkedIn OpenID, documents, portfolio, Master CV export, project URL clip, CV chat, applications).
 - **apps/ai**: Modular Python/FastAPI service (Gemini). Owns `GEMINI_API_KEY`; internal bearer auth only.
 - **apps/worker**: BullMQ job discovery, compose/send, Gmail sync, contact notifications, scheduling.
-- **packages/core**: shared types and deterministic scoring/composition helpers.
+- **packages/core**: shared types, Master CV text, portfolio defaults (incl. education), deterministic scoring/composition helpers.
 - **prisma**: PostgreSQL schema/migrations.
 
 ## Nest API module map
@@ -19,10 +19,10 @@ apps/api/src/
   app.module.ts
   config/                 env + origins
   common/                 prisma, queue, security
-  documents/              pdf, gmail-mime, docx, portfolio-import, contact-email
+  documents/              pdf, gmail-mime, docx, portfolio-import, contact-email, project-clip
   ai/                     ai-client (HTTP to Python)
   modules/
-    workspace/            AppService (actions + state)
+    workspace/            AppService (actions + state + CV-fit refresh)
     health/ state/ actions/ tasks/
     resumes/ portfolio/ assets/ interview/ integrations/ auth/
 ```
@@ -33,8 +33,8 @@ apps/api/src/
 apps/ai/app/
   main.py                 FastAPI app + routers
   config.py deps.py
-  routers/                health, resumes, applications, interviews, portfolio
-  services/               gemini, evidence, resume_compose, email_compose, portfolio_parse, interview
+  routers/                health, resumes, applications, interviews, portfolio, cv, jobs
+  services/               gemini, evidence, resume_compose, email_compose, portfolio_parse, interview, cv_chat, job_fit
   schemas/                request/response models
 ```
 
@@ -51,6 +51,10 @@ All private endpoints require the allowlisted Clerk JWT session. Mutations requi
 | GET /api/tasks/:id                                            | Background task status/progress            |
 | POST /api/resume/import                                       | Extract PDF/DOCX/TXT text for owner review |
 | GET /api/resumes/:id/download?format=pdf\|docx&kind=cv\|cover | Versioned CV or cover letter               |
+| GET /api/portfolio/master-cv                                  | Standard Master CV PDF export              |
+| POST /api/portfolio/from-cv                                   | CV upload → structured Master CV draft     |
+| POST /api/projects/clip                                       | Safe OG/meta clip for project URLs         |
+| POST /api/cv/chat                                             | Structured Master CV chat patches          |
 | POST /api/assets/upload                                       | Private S3 media upload                    |
 | GET /api/assets/:id                                           | Owner-only signed asset redirect           |
 | GET /api/interview/:jobId                                     | Role-specific practice kit                 |
@@ -61,7 +65,7 @@ All private endpoints require the allowlisted Clerk JWT session. Mutations requi
 | GET /api/public/assets/:id                                    | Published media only                       |
 | POST /api/public/contact                                      | Rate-limited inquiry ingestion             |
 
-Action bodies are validated in the workspace service. Actions include `profile.save`, `mode.save`, `settings.save`, `source.add`, `source.toggle`, `scan`, `job.import`, `job.save`, `job.hide`, `job.view`, `application.update`, `application.reapply`, `application.compose`, `application.send`, `resume.generate`, `resume.batch`, `resume.ready`, `portfolio.save`, `portfolio.publish`, `portfolio.unpublish`, `portfolio.contact-settings`, `recruiter.save`, `recruiter.delete`, `gmail.sync`, `gmail.link`, `gmail.disconnect`, `linkedin.import`, and `linkedin.disconnect`.
+Action bodies are validated in the workspace service. Actions include `profile.save`, `mode.save`, `settings.save`, `source.add`, `source.toggle`, `scan`, `discovery.search`, `discovery.save`, `job.import`, `job.save`, `job.hide`, `job.view`, `job.apply`, `jobs.refit`, `application.update`, `application.reapply`, `application.compose`, `application.send`, `resume.generate`, `resume.batch`, `resume.ready`, `portfolio.save`, `portfolio.publish`, `portfolio.unpublish`, `portfolio.contact-settings`, `recruiter.save`, `recruiter.delete`, `gmail.sync`, `gmail.link`, `gmail.disconnect`, `linkedin.import`, and `linkedin.disconnect`.
 
 Example asynchronous request:
 
@@ -80,8 +84,8 @@ Returns `{ "taskId": "..." }`. Batch generation accepts `{ "jobIds": ["..."], "m
 1. A configured employer board is fetched through its fixed official API hostname with response size/time limits and no redirects.
 2. Collectors normalize role, technology, salary, location, and source details. Unknown country eligibility is preserved.
 3. Sightings merge on source ID/canonical URL. Cross-provider descriptions merge only when employer/title/location agree and content similarity is very high. Distinct source requisitions remain distinct for genuine reposts.
-4. Each career mode gets an independent fit score and a separate eligibility result.
-5. The owner reviews jobs and queues CVs. The Python service optionally calls Gemini to select existing evidence IDs / compose emails, then assembles original facts into documents. NestJS never holds the model key. Resume versions remain immutable after generation.
+4. Discover Jobs requires a Master Resume, then `discovery.search` ranks by CV fit / keyword score for the chosen title + workplace and returns at most 10 unapplied jobs. `job.apply` opens the employer link client-side and marks Applied so the role leaves Discover permanently.
+5. The owner reviews jobs and queues CVs. The Python service optionally calls Gemini to select existing evidence IDs / compose emails / chat-patch the Master CV, then assembles original facts into documents. NestJS never holds the model key. Resume versions remain immutable after generation.
 6. Opening an employer link records activity. Explicit confirmation selects the submitted CV and timestamps the application. Reapplication archives the prior association in its timeline before starting again.
 7. Gmail imports recruitment thread headers/snippets, labels likely categories, and leaves ambiguous application association to the owner. It never changes an application stage automatically.
 8. Portfolio publication copies a validated draft to a separate public JSON snapshot. Public endpoints never return the owner profile, integrations, inbox, job search, or private documents.

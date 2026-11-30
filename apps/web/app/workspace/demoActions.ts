@@ -46,6 +46,58 @@ function demoAction(s: AppState, action: string, d: any): AppState {
         note: "Opened employer application page. Submission not confirmed.",
       });
   }
+  if (action === "job.apply") {
+    n.jobs = n.jobs.map((j) => (j.id === d.id ? { ...j, viewed: true } : j));
+    const existing = n.applications.find((a) => a.jobId === d.id);
+    if (existing) {
+      existing.stage = "Applied";
+      existing.appliedAt = existing.appliedAt || now;
+      existing.events.push({
+        id: crypto.randomUUID(),
+        type: "applied",
+        at: now,
+        note: "Applied via Discover (employer application link).",
+      });
+    } else {
+      n.applications.push({
+        id: crypto.randomUUID(),
+        jobId: d.id,
+        stage: "Applied",
+        resumeId: null,
+        appliedAt: now,
+        followUp: null,
+        events: [
+          {
+            id: crypto.randomUUID(),
+            type: "applied",
+            at: now,
+            note: "Applied via Discover (employer application link).",
+          },
+        ],
+      });
+    }
+  }
+  if (action === "discovery.save") {
+    n.settings = {
+      ...n.settings,
+      discoveryTitle: d.title,
+      discoveryWorkplace: d.workplace,
+      discoveryPrompt: d.prompt || "",
+      ...(d.masterResume !== undefined
+        ? { masterResume: d.masterResume }
+        : {}),
+    };
+  }
+  if (action === "discovery.search") {
+    n.settings = {
+      ...n.settings,
+      dailyTarget: 10,
+      discoveryTitle: d.title,
+      discoveryWorkplace: d.workplace,
+      discoveryPrompt: d.prompt || "",
+    };
+    // Ranking returned by WorkspaceShell act() wrapper in demo mode.
+  }
   if (action === "job.import") {
     const url = canonicalUrl(d.url);
     if (n.jobs.some((j) => canonicalUrl(j.url) === url))
@@ -156,7 +208,56 @@ function demoAction(s: AppState, action: string, d: any): AppState {
     localStorage.removeItem("jobnester-published-demo");
     localStorage.setItem("jobnester-unpublished-demo", "true");
   }
-  if (action === "portfolio.save") n.portfolio = d;
+  if (action === "portfolio.save") {
+    n.portfolio = d;
+    const evidence = (d.experience || [])
+      .filter((e: { company?: string; role?: string }) => e.company && e.role)
+      .map(
+        (e: {
+          id: string;
+          company: string;
+          role: string;
+          start: string;
+          end: string;
+          text: string;
+        }) => ({
+          ...e,
+          text: e.text?.trim() || `${e.role} at ${e.company}`,
+        }),
+      );
+    if (d.skills?.length) n.profile.skills = d.skills;
+    if (evidence.length) {
+      n.profile.evidence = evidence;
+      n.profile.confirmed = true;
+    }
+    if (d.name) n.profile.name = d.name;
+    if (d.headline) n.profile.headline = d.headline;
+    n.jobs = n.jobs.map((j) => matchAll(j, n.profile, n.modes));
+  }
+  if (action === "jobs.refit") {
+    n.jobs = n.jobs.map((j) => {
+      const matches = { ...j.matches };
+      for (const mode of n.modes) {
+        const base = matches[mode.id] || {
+          score: 0,
+          eligibility: "Needs verification" as const,
+          reasons: [],
+          gaps: [],
+        };
+        matches[mode.id] = {
+          ...base,
+          cvFit: {
+            score: base.score,
+            reasons: ["Demo CV fit mirrors skill match."],
+            gaps: base.gaps,
+            strengths: n.profile.skills.slice(0, 5),
+            method: "demo",
+          },
+        };
+      }
+      return { ...j, matches };
+    });
+  }
   if (action === "portfolio.publish") {
     n.portfolio.published = true;
     localStorage.removeItem("jobnester-unpublished-demo");

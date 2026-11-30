@@ -13,7 +13,11 @@ export function documentHtml(title: string, text: string) {
   const blocks = text.split("\n").map((line, i) => {
     const safe = escapeHtml(line || " ");
     if (i === 0) return `<h1>${safe}</h1>`;
-    if (/^(SKILLS|EXPERIENCE|COVER LETTER|SUMMARY)$/i.test(line.trim()))
+    if (
+      /^(SKILLS|EXPERIENCE|EDUCATION|PROJECTS|CERTIFICATIONS|COVER LETTER|SUMMARY)$/i.test(
+        line.trim(),
+      )
+    )
       return `<h2>${safe}</h2>`;
     return `<p>${safe}</p>`;
   });
@@ -65,7 +69,11 @@ function pdfkitFallback(text: string): Promise<Buffer> {
     doc.on("error", reject);
     text.split("\n").forEach((line, i) => {
       if (i === 0) doc.font("Helvetica-Bold").fontSize(20);
-      else if (/^(SKILLS|EXPERIENCE|COVER LETTER|SUMMARY)$/i.test(line.trim()))
+      else if (
+        /^(SKILLS|EXPERIENCE|EDUCATION|PROJECTS|CERTIFICATIONS|COVER LETTER|SUMMARY)$/i.test(
+          line.trim(),
+        )
+      )
         doc.moveDown(0.45).font("Helvetica-Bold").fontSize(11);
       else doc.font("Helvetica").fontSize(10);
       doc.text(line || " ", { lineGap: 3.5 });
