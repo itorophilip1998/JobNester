@@ -132,12 +132,24 @@ export function normalizePosting(
     )
   )
     return null;
+  const workplaceRaw = String(
+    raw.workplaceType || raw.workplace || raw.locationType || "",
+  ).toLowerCase();
+  const hybrid =
+    workplaceRaw.includes("hybrid") ||
+    /\bhybrid\b/i.test(`${location} ${desc}`);
   const remote =
     raw.isRemote === true ||
-    raw.workplaceType === "remote" ||
+    workplaceRaw === "remote" ||
     /\bremote\b/i.test(location) ||
     /\b(?:fully remote|100% remote|remote position|remote role)\b/i.test(desc);
-  const eligibility = locationEligibility(location, desc, remote);
+  const workplaceType = hybrid
+    ? ("hybrid" as const)
+    : remote
+      ? ("remote" as const)
+      : ("onsite" as const);
+  const isRemote = workplaceType === "remote" || workplaceType === "hybrid";
+  const eligibility = locationEligibility(location, desc, isRemote);
   let salary = "Not disclosed",
     salaryMin: number | null = null;
   const range = raw.salaryRange || raw.compensation?.compensationTierSummary;
@@ -181,7 +193,8 @@ export function normalizePosting(
     company: source.company,
     title,
     location,
-    remote,
+    remote: isRemote,
+    workplaceType,
     ...eligibility,
     salary,
     salaryMin,

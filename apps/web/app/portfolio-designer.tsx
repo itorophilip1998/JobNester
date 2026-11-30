@@ -120,6 +120,7 @@ export function PortfolioDesigner({
                 {
                   work: "Selected work",
                   about: "About & experience",
+                  education: "Education",
                   resume: "Résumé",
                   certifications: "Certifications",
                   contact: "Contact",

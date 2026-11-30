@@ -26,6 +26,7 @@ def portfolio_from_text(text: str):
         "professional summary": "summary",
         "profile": "summary",
         "education": "education",
+        "academic background": "education",
         "contact": "contact",
         "interests": "interests",
     }
@@ -70,6 +71,30 @@ def portfolio_from_text(text: str):
                 "description": "",
             }
         )
+    education = []
+    for line in sections.get("education", []):
+        parts = re.split(r"\s[|–—]\s", line)
+        if education and (
+            dates := re.match(r"^(\d{4})\s*[–—-]\s*(Present|Current|\d{4})$", line, re.I)
+        ):
+            education[-1]["start"], education[-1]["end"] = dates.group(1), dates.group(2)
+        elif len(parts) >= 2 and not re.search(r"https?://", line, re.I):
+            education.append(
+                {
+                    "id": f"cv-education-{len(education)}",
+                    "school": parts[0][:200],
+                    "degree": parts[1][:200] if len(parts) > 1 else "",
+                    "field": parts[2][:200] if len(parts) > 2 else "",
+                    "start": "",
+                    "end": "",
+                    "location": "",
+                    "highlights": "",
+                }
+            )
+        elif education:
+            education[-1]["highlights"] += (
+                "\n" if education[-1]["highlights"] else ""
+            ) + line
     experiences = []
     for line in sections.get("experience", []):
         parts = re.split(r"\s[|–—]\s", line)
@@ -120,6 +145,7 @@ def portfolio_from_text(text: str):
         "bio": " ".join(sections.get("summary", []))[:10000],
         "skills": skills,
         "experience": experiences,
+        "education": education,
         "certifications": certifications,
         "projects": projects,
         "reviewRequired": True,
@@ -137,9 +163,11 @@ async def portfolio_from_cv(data: PortfolioImportRequest):
             (
                 "Structure a portfolio draft from CV text. Return JSON with keys name, headline, "
                 "email, github, bio, skills (string array), experience (array of "
-                "{role,company,start,end,text}), projects (array of {title,description,url,repositoryUrl,tags}), "
+                "{role,company,start,end,text}), education (array of "
+                "{school,degree,field,start,end,location,highlights}), "
+                "projects (array of {title,description,url,repositoryUrl,tags}), "
                 "certifications (array of {name,issuer,issuedAt,credentialUrl,description}). "
-                "Never invent employers, dates, or achievements that are not present in the text."
+                "Never invent employers, schools, dates, or achievements that are not present in the text."
             ),
             {"cvText": data.text[:40000]},
         )
@@ -165,6 +193,25 @@ async def portfolio_from_cv(data: PortfolioImportRequest):
                 )
             if experiences:
                 base["experience"] = experiences
+        if isinstance(result.get("education"), list):
+            education = []
+            for i, item in enumerate(result["education"][:40]):
+                if not isinstance(item, dict):
+                    continue
+                education.append(
+                    {
+                        "id": f"cv-education-{i}",
+                        "school": str(item.get("school") or "")[:200],
+                        "degree": str(item.get("degree") or "")[:200],
+                        "field": str(item.get("field") or "")[:200],
+                        "start": str(item.get("start") or "")[:50],
+                        "end": str(item.get("end") or "")[:50],
+                        "location": str(item.get("location") or "")[:200],
+                        "highlights": str(item.get("highlights") or "")[:5000],
+                    }
+                )
+            if education:
+                base["education"] = education
         if isinstance(result.get("projects"), list):
             projects = []
             for i, item in enumerate(result["projects"][:40]):
@@ -185,6 +232,24 @@ async def portfolio_from_cv(data: PortfolioImportRequest):
                 )
             if projects:
                 base["projects"] = projects
+        if isinstance(result.get("certifications"), list):
+            certifications = []
+            for i, item in enumerate(result["certifications"][:40]):
+                if not isinstance(item, dict):
+                    continue
+                certifications.append(
+                    {
+                        "id": f"cv-cert-{i}",
+                        "name": str(item.get("name") or "")[:200],
+                        "issuer": str(item.get("issuer") or "")[:200],
+                        "issuedAt": str(item.get("issuedAt") or "")[:100],
+                        "credentialUrl": str(item.get("credentialUrl") or "")[:500],
+                        "image": "",
+                        "description": str(item.get("description") or "")[:5000],
+                    }
+                )
+            if certifications:
+                base["certifications"] = certifications
         base["method"] = "ai-structured"
         base["reviewRequired"] = True
         return base

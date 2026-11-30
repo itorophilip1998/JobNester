@@ -97,18 +97,28 @@ export interface Profile {
   phone?: string;
   portfolioUrl?: string;
 }
+export interface CvFit {
+  score: number;
+  reasons: string[];
+  gaps: string[];
+  strengths: string[];
+  method?: string;
+}
 export interface Match {
   score: number;
   eligibility: Eligibility;
   reasons: string[];
   gaps: string[];
+  cvFit?: CvFit;
 }
+export type WorkplaceType = "remote" | "hybrid" | "onsite";
 export interface Job {
   id: string;
   company: string;
   title: string;
   location: string;
   remote: boolean;
+  workplaceType?: WorkplaceType;
   countries: string[];
   worldwide: boolean;
   salary: string;
@@ -158,12 +168,24 @@ export interface Resume {
   evidenceIds: string[];
 }
 export {
+  normalizeSectionOrder,
   portfolioDefaults,
   portfolioSections,
   productLink,
   publicAssetReferences,
+  masterCvText,
 } from "./portfolio.js";
 export type { PortfolioSection } from "./portfolio.js";
+export interface Education {
+  id: string;
+  school: string;
+  degree: string;
+  field: string;
+  start: string;
+  end: string;
+  location: string;
+  highlights: string;
+}
 export interface Portfolio {
   layout?: "studio" | "editorial";
   accentColor?: string;
@@ -171,9 +193,24 @@ export interface Portfolio {
   heroHeading?: string;
   avatar?: string;
   sections?: Partial<
-    Record<"work" | "about" | "resume" | "certifications" | "contact", boolean>
+    Record<
+      | "work"
+      | "about"
+      | "education"
+      | "resume"
+      | "certifications"
+      | "contact",
+      boolean
+    >
   >;
-  sectionOrder?: ("work" | "about" | "resume" | "certifications" | "contact")[];
+  sectionOrder?: (
+    | "work"
+    | "about"
+    | "education"
+    | "resume"
+    | "certifications"
+    | "contact"
+  )[];
   resume?: { url: string; name: string };
   certifications?: {
     id: string;
@@ -185,6 +222,7 @@ export interface Portfolio {
     description: string;
     documentType?: "image" | "pdf";
   }[];
+  education?: Education[];
   name: string;
   headline: string;
   bio: string;
@@ -215,11 +253,20 @@ export interface Source {
   lastRun: string | null;
   lastError: string | null;
 }
+export interface MasterResume {
+  url: string;
+  name: string;
+  uploadedAt: string;
+}
 export interface Settings {
   dailyTarget: number;
   scanTime: string;
   scanEnabled: boolean;
   aiBudget: number;
+  discoveryTitle?: string;
+  discoveryWorkplace?: WorkplaceType;
+  discoveryPrompt?: string;
+  masterResume?: MasterResume | null;
 }
 export interface Task {
   id: string;
@@ -299,15 +346,20 @@ export function emptyState(): AppState {
       skills: [],
       projects: [],
       experience: [],
+      education: [],
       published: false,
       publicResumeId: null,
     },
     sources: [],
     settings: {
-      dailyTarget: 20,
+      dailyTarget: 10,
       scanTime: "07:00",
       scanEnabled: false,
       aiBudget: 10,
+      discoveryTitle: "Full Stack Engineer",
+      discoveryWorkplace: "remote",
+      discoveryPrompt: "",
+      masterResume: null,
     },
     tasks: [],
     recruiters: [],
@@ -428,6 +480,50 @@ export function matchAll(j: Job, p: Profile, ms: CareerMode[] = modes): Job {
     ...j,
     matches: Object.fromEntries(ms.map((m) => [m.id, matchJob(j, p, m)])),
   };
+}
+export function jobWorkplace(job: Job): WorkplaceType {
+  if (job.workplaceType) return job.workplaceType;
+  return job.remote ? "remote" : "onsite";
+}
+/** Rank unapplied Discover matches: CV fit first, then keyword score. */
+export function rankDiscoverJobs(
+  jobs: Job[],
+  opts: {
+    modeId: string;
+    workplace: WorkplaceType;
+    title?: string;
+    appliedJobIds?: Set<string>;
+    limit?: number;
+  },
+): Job[] {
+  const title = normalize(opts.title || "");
+  const titleTokens = title.split(" ").filter((t) => t.length > 2);
+  const applied = opts.appliedJobIds || new Set<string>();
+  const limit = opts.limit ?? 10;
+  const base = jobs.filter((j) => j.active && !j.hidden && !applied.has(j.id));
+  const scoreOf = (j: Job) => {
+    const m = j.matches[opts.modeId];
+    return m?.cvFit?.score ?? m?.score ?? 0;
+  };
+  const titleHit = (j: Job) => {
+    if (!titleTokens.length) return true;
+    const hay = normalize(`${j.title} ${j.description}`);
+    return titleTokens.some((t) => hay.includes(t));
+  };
+  const workplaceHit = (j: Job) => {
+    const wp = jobWorkplace(j);
+    if (opts.workplace === "remote") return wp === "remote" || wp === "hybrid";
+    return wp === opts.workplace;
+  };
+  const sortTake = (list: Job[]) =>
+    [...list].sort((a, b) => scoreOf(b) - scoreOf(a)).slice(0, limit);
+  const strict = sortTake(base.filter((j) => workplaceHit(j) && titleHit(j)));
+  if (strict.length) return strict;
+  const byWorkplace = sortTake(base.filter(workplaceHit));
+  if (byWorkplace.length) return byWorkplace;
+  const byTitle = sortTake(base.filter(titleHit));
+  if (byTitle.length) return byTitle;
+  return sortTake(base);
 }
 export function composeResume(
   profile: Profile,

@@ -14,11 +14,16 @@ import {
 import { FileInterceptor } from "@nestjs/platform-express";
 import type { Response } from "express";
 import { z } from "zod";
-import type { Portfolio } from "@jobnester/core";
-import { AppService } from "../workspace/workspace.service.js";
-import { db } from "../../common/prisma.js";
+import {
+  masterCvText,
+  portfolioDefaults,
+  type Portfolio,
+} from "@jobnester/core";
+import { AppService, portfolioSchema } from "../workspace/workspace.service.js";
+import { db, json } from "../../common/prisma.js";
 import { extractCv } from "../../documents/portfolio-import.js";
 import { documentResponse } from "../../documents/document-response.js";
+import { clipProjectUrl } from "../../documents/project-clip.js";
 import { uploadAsset } from "../assets/assets.js";
 import { aiRequest } from "../../ai/ai-client.js";
 
@@ -29,6 +34,20 @@ export class PortfolioController {
   @Get("portfolio/draft")
   async portfolioDraft() {
     return (await this.service.owner()).portfolioDraft;
+  }
+
+  @Get("portfolio/master-cv")
+  async masterCv(@Res() res: Response) {
+    const owner = await this.service.owner();
+    const draft = portfolioDefaults(
+      (owner.portfolioDraft || {}) as unknown as Portfolio,
+    );
+    const text = masterCvText(draft);
+    if (text.trim().length < 20)
+      throw new BadRequestException(
+        "Add identity and at least one section before exporting a Master CV.",
+      );
+    await documentResponse(res, text, "pdf", `${draft.name || "Master"}-CV`);
   }
 
   @Post("portfolio/from-cv")
@@ -50,6 +69,7 @@ export class PortfolioController {
         github: z.string(),
         skills: z.array(z.string()),
         experience: z.array(z.any()),
+        education: z.array(z.any()).default([]),
         certifications: z.array(z.any()),
         projects: z.array(z.any()),
         reviewRequired: z.boolean(),
@@ -62,6 +82,47 @@ export class PortfolioController {
       ...generated,
       resume: { url: upload.url, name: file.originalname },
     };
+  }
+
+  @Post("projects/clip")
+  async clipProject(@Body() body: unknown) {
+    const data = z
+      .object({ url: z.string().url().max(2000) })
+      .safeParse(body);
+    if (!data.success)
+      throw new BadRequestException("Provide a valid project URL.");
+    return clipProjectUrl(data.data.url);
+  }
+
+  @Post("cv/chat")
+  async cvChat(@Body() body: unknown) {
+    const data = z
+      .object({
+        message: z.string().trim().min(1).max(4000),
+        apply: z.boolean().optional().default(false),
+      })
+      .safeParse(body);
+    if (!data.success)
+      throw new BadRequestException("Enter a chat message to update your CV.");
+    const owner = await this.service.owner();
+    const draft = portfolioDefaults(
+      (owner.portfolioDraft || {}) as unknown as Portfolio,
+    );
+    const result = await aiRequest(
+      "/v1/cv/chat",
+      { cv: draft, message: data.data.message, useAi: true },
+      z.object({
+        reply: z.string(),
+        patch: z.record(z.string(), z.any()),
+        method: z.string().optional(),
+      }),
+    );
+    if (!data.data.apply || !Object.keys(result.patch).length) return result;
+    const merged = portfolioSchema.parse(
+      portfolioDefaults({ ...draft, ...result.patch } as Portfolio),
+    );
+    await this.service.action("portfolio.save", merged);
+    return { ...result, draft: merged };
   }
 
   @Get("public/portfolio")

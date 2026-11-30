@@ -11,16 +11,23 @@ import {
   canonicalUrl,
   fingerprint,
   stages,
+  portfolioDefaults,
+  normalizeSectionOrder,
+  masterCvText,
+  rankDiscoverJobs,
   type AppState,
   type Job,
   type Profile,
   type Portfolio,
   type CareerMode,
   type Settings,
+  type CvFit,
+  type WorkplaceType,
 } from "@jobnester/core";
 import { unseal } from "../../common/security.js";
 import { db, json } from "../../common/prisma.js";
 import { queue } from "../../common/queue.js";
+import { aiRequest } from "../../ai/ai-client.js";
 export { db, json } from "../../common/prisma.js";
 export { queue } from "../../common/queue.js";
 const id = z.string().min(1).max(200);
@@ -85,6 +92,14 @@ export const profileSchema = z
     (p) => !p.confirmed || p.evidence.length > 0,
     "Confirmed profiles need at least one experience record",
   );
+const portfolioSection = z.enum([
+  "work",
+  "about",
+  "education",
+  "resume",
+  "certifications",
+  "contact",
+]);
 export const portfolioSchema = z.object({
   layout: z.enum(["studio", "editorial"]).default("studio"),
   accentColor: z
@@ -101,6 +116,7 @@ export const portfolioSchema = z.object({
     .object({
       work: z.boolean(),
       about: z.boolean(),
+      education: z.boolean().default(true),
       resume: z.boolean(),
       certifications: z.boolean(),
       contact: z.boolean(),
@@ -108,15 +124,24 @@ export const portfolioSchema = z.object({
     .default({
       work: true,
       about: true,
+      education: true,
       resume: true,
       certifications: true,
       contact: true,
     }),
   sectionOrder: z
-    .array(z.enum(["work", "about", "resume", "certifications", "contact"]))
-    .length(5)
-    .refine((a) => new Set(a).size === 5)
-    .default(["work", "about", "resume", "certifications", "contact"]),
+    .array(portfolioSection)
+    .min(5)
+    .max(6)
+    .transform((a) => normalizeSectionOrder(a))
+    .default([
+      "work",
+      "about",
+      "education",
+      "resume",
+      "certifications",
+      "contact",
+    ]),
   resume: z.object({ url: optionalUrl, name: z.string().max(200) }).optional(),
   certifications: z
     .array(
@@ -132,6 +157,21 @@ export const portfolioSchema = z.object({
       }),
     )
     .max(100)
+    .default([]),
+  education: z
+    .array(
+      z.object({
+        id,
+        school: short,
+        degree: z.string().max(200),
+        field: z.string().max(200),
+        start: z.string().max(200),
+        end: z.string().max(200),
+        location: z.string().max(200),
+        highlights: z.string().max(5000),
+      }),
+    )
+    .max(40)
     .default([]),
   name: short,
   headline: short,
@@ -166,6 +206,31 @@ export const portfolioSchema = z.object({
   published: z.boolean(),
   publicResumeId: id.nullable(),
 });
+/** Mirror Master CV experience/skills into the matching profile. */
+export function syncProfileFromPortfolio(
+  profile: Profile,
+  draft: Portfolio,
+): Profile {
+  const evidence = draft.experience
+    .filter((e) => e.company?.trim() && e.role?.trim())
+    .map((e) => ({
+      id: e.id,
+      company: e.company,
+      role: e.role,
+      start: e.start || "",
+      end: e.end || "",
+      text: e.text.trim() || `${e.role} at ${e.company}`,
+    }));
+  return {
+    ...profile,
+    name: draft.name || profile.name,
+    headline: draft.headline || profile.headline,
+    skills: draft.skills.length ? draft.skills : profile.skills,
+    evidence: evidence.length ? evidence : profile.evidence,
+    contactEmail: draft.email || profile.contactEmail,
+    confirmed: evidence.length ? true : profile.confirmed,
+  };
+}
 const schemas: Record<string, z.ZodType> = {
   "profile.save": profileSchema,
   "mode.save": z.object({
@@ -190,12 +255,37 @@ const schemas: Record<string, z.ZodType> = {
   "job.save": z.object({ id }),
   "job.hide": z.object({ id }),
   "job.view": z.object({ id }),
+  "job.apply": z.object({ id }),
   "job.import": z.object({
     url: httpUrl,
     company: short,
     title: short,
     location: z.string().max(200).default("Not specified"),
     description: z.string().min(10).max(50000),
+  }),
+  "discovery.search": z.object({
+    title: z.string().trim().min(1).max(200).default("Full Stack Engineer"),
+    workplace: z.enum(["remote", "hybrid", "onsite"]).default("remote"),
+    prompt: z.string().max(4000).default(""),
+    modeId: id.optional(),
+  }),
+  "discovery.rank": z.object({
+    title: z.string().trim().min(1).max(200).default("Full Stack Engineer"),
+    workplace: z.enum(["remote", "hybrid", "onsite"]).default("remote"),
+    modeId: id.optional(),
+  }),
+  "discovery.save": z.object({
+    title: z.string().trim().min(1).max(200).default("Full Stack Engineer"),
+    workplace: z.enum(["remote", "hybrid", "onsite"]).default("remote"),
+    prompt: z.string().max(4000).default(""),
+    masterResume: z
+      .object({
+        url: optionalUrl,
+        name: z.string().max(200),
+        uploadedAt: z.string().max(50),
+      })
+      .nullable()
+      .optional(),
   }),
   "application.update": z.object({
     id,
@@ -223,6 +313,9 @@ const schemas: Record<string, z.ZodType> = {
   "resume.batch": z.object({ jobIds: z.array(id).min(1).max(20), modeId: id }),
   "resume.generate": z.object({ jobId: id, modeId: id }),
   "resume.ready": z.object({ id }),
+  "jobs.refit": z.object({
+    limit: z.number().int().min(1).max(40).optional().default(20),
+  }),
   "portfolio.save": portfolioSchema,
   "portfolio.publish": z.object({}),
   "portfolio.unpublish": z.object({}),
@@ -230,10 +323,21 @@ const schemas: Record<string, z.ZodType> = {
     email: z.union([z.literal(""), z.email()]),
   }),
   "settings.save": z.object({
-    dailyTarget: z.number().int().min(20).max(500),
+    dailyTarget: z.number().int().min(10).max(500),
     scanTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
     scanEnabled: z.boolean(),
     aiBudget: z.number().min(0).max(1000),
+    discoveryTitle: z.string().max(200).optional(),
+    discoveryWorkplace: z.enum(["remote", "hybrid", "onsite"]).optional(),
+    discoveryPrompt: z.string().max(4000).optional(),
+    masterResume: z
+      .object({
+        url: optionalUrl,
+        name: z.string().max(200),
+        uploadedAt: z.string().max(50),
+      })
+      .nullable()
+      .optional(),
   }),
   "source.add": z.object({
     company: short,
@@ -467,6 +571,54 @@ export class AppService {
           });
         break;
       }
+      case "job.apply": {
+        const job = await db.job.findUnique({ where: { id: d.id } });
+        if (!job) throw new NotFoundException("Job not found");
+        const payload = job.payload as unknown as Job;
+        const ready = await db.resume.findFirst({
+          where: { jobId: d.id, ready: true },
+          orderBy: { createdAt: "desc" },
+        });
+        const now = new Date();
+        await db.job.update({ where: { id: d.id }, data: { viewed: true } });
+        const existing = await db.application.findUnique({
+          where: { jobId: d.id },
+        });
+        if (existing) {
+          await db.application.update({
+            where: { id: existing.id },
+            data: {
+              stage: "Applied",
+              appliedAt: existing.appliedAt || now,
+              resumeId: ready?.id || existing.resumeId,
+              events: {
+                create: {
+                  type: "applied",
+                  note: "Applied via Discover (employer application link).",
+                },
+              },
+            },
+          });
+        } else {
+          await db.application.create({
+            data: {
+              jobId: d.id,
+              stage: "Applied",
+              appliedAt: now,
+              resumeId: ready?.id || null,
+              contactEmail: payload.contactEmail || null,
+              sendStatus: "none",
+              events: {
+                create: {
+                  type: "applied",
+                  note: "Applied via Discover (employer application link).",
+                },
+              },
+            },
+          });
+        }
+        break;
+      }
       case "job.import": {
         const url = canonicalUrl(d.url);
         if (await db.job.findUnique({ where: { url } }))
@@ -482,6 +634,7 @@ export class AppService {
             location: d.location || "Not specified",
             url,
             remote: false,
+            workplaceType: "onsite",
             countries: [],
             worldwide: false,
             salary: "Not disclosed",
@@ -688,17 +841,31 @@ export class AppService {
         break;
       }
       case "portfolio.save": {
+        const draft = portfolioSchema.parse(portfolioDefaults(d));
         if (
-          d.publicResumeId &&
+          draft.publicResumeId &&
           !(await db.resume.findFirst({
-            where: { id: d.publicResumeId, ready: true },
+            where: { id: draft.publicResumeId, ready: true },
           }))
         )
           throw new BadRequestException("Public CV must be reviewed.");
+        const profile = syncProfileFromPortfolio(
+          o.profile as unknown as Profile,
+          draft,
+        );
         await db.owner.update({
           where: { id: o.id },
-          data: { portfolioDraft: json(d) },
+          data: {
+            portfolioDraft: json(draft),
+            profile: json(profile),
+          },
         });
+        await this.rematch(profile, o.modes as unknown as CareerMode[]);
+        void this.refreshCvFit(15).catch(() => undefined);
+        break;
+      }
+      case "jobs.refit": {
+        await this.refreshCvFit(d.limit ?? 20);
         break;
       }
       case "portfolio.contact-settings": {
@@ -722,20 +889,32 @@ export class AppService {
         break;
       }
       case "portfolio.publish": {
-        const p = portfolioSchema.parse(o.portfolioDraft);
+        const p = portfolioSchema.parse(
+          portfolioDefaults(o.portfolioDraft as unknown as Portfolio),
+        );
+        const profile = syncProfileFromPortfolio(
+          o.profile as unknown as Profile,
+          p,
+        );
         await db.owner.update({
           where: { id: o.id },
           data: {
             portfolioPublished: json({ ...p, published: true }),
             portfolioDraft: json({ ...p, published: true }),
+            profile: json(profile),
           },
         });
+        await this.rematch(profile, o.modes as unknown as CareerMode[]);
         break;
       }
       case "settings.save": {
+        const settings = {
+          ...(o.settings as unknown as Settings),
+          ...d,
+        };
         await db.owner.update({
           where: { id: o.id },
-          data: { settings: json(d) },
+          data: { settings: json(settings) },
         });
         break;
       }
@@ -827,6 +1006,166 @@ export class AppService {
           );
         return this.task("scan");
       }
+      case "discovery.save": {
+        const settings = {
+          ...(o.settings as unknown as Settings),
+          discoveryTitle: d.title,
+          discoveryWorkplace: d.workplace as WorkplaceType,
+          discoveryPrompt: d.prompt || "",
+          ...(d.masterResume !== undefined
+            ? { masterResume: d.masterResume }
+            : {}),
+        };
+        await db.owner.update({
+          where: { id: o.id },
+          data: { settings: json(settings) },
+        });
+        break;
+      }
+      case "discovery.search": {
+        const draft = portfolioDefaults(
+          (o.portfolioDraft || {}) as unknown as Portfolio,
+        );
+        const settings = o.settings as unknown as Settings;
+        const hasResume =
+          !!settings.masterResume?.url ||
+          !!draft.resume?.url ||
+          masterCvText(draft).trim().length >= 40;
+        if (!hasResume)
+          throw new BadRequestException(
+            "Upload your Master Resume before searching for jobs.",
+          );
+        let intent = {
+          title: d.title as string,
+          workplace: d.workplace as WorkplaceType,
+          keywords: [] as string[],
+        };
+        if ((d.prompt || "").trim()) {
+          try {
+            intent = await aiRequest(
+              "/v1/jobs/search-intent",
+              {
+                prompt: d.prompt,
+                title: d.title,
+                workplace: d.workplace,
+                useAi: true,
+              },
+              z.object({
+                title: z.string(),
+                workplace: z.enum(["remote", "hybrid", "onsite"]),
+                keywords: z.array(z.string()).default([]),
+              }),
+            );
+          } catch {
+            /* keep defaults */
+          }
+        }
+        const title = intent.title || d.title;
+        const workplace = (intent.workplace || d.workplace) as WorkplaceType;
+        const nextSettings: Settings = {
+          ...settings,
+          dailyTarget: 10,
+          discoveryTitle: title,
+          discoveryWorkplace: workplace,
+          discoveryPrompt: d.prompt || "",
+        };
+        await db.owner.update({
+          where: { id: o.id },
+          data: { settings: json(nextSettings) },
+        });
+
+        const profile = o.profile as unknown as Profile;
+        let taskId: string | undefined;
+        let scanning = false;
+        if (
+          profile.country &&
+          (await db.source.count({ where: { enabled: true } }))
+        ) {
+          try {
+            const task = await this.task("scan");
+            taskId = (task as { taskId?: string }).taskId;
+            scanning = !!taskId;
+          } catch {
+            const running = await db.task.findFirst({
+              where: { type: "scan", status: { in: ["queued", "running"] } },
+              orderBy: { createdAt: "desc" },
+            });
+            if (running) {
+              taskId = running.id;
+              scanning = true;
+            }
+          }
+        }
+        await db.auditLog.create({
+          data: {
+            action: "discovery.search",
+            metadata: json({
+              title,
+              workplace,
+              taskId: taskId || null,
+              keywords: intent.keywords || [],
+            }),
+          },
+        });
+        // Client polls the scan, then calls discovery.rank when finished.
+        return {
+          ok: true,
+          pending: scanning,
+          taskId,
+          title,
+          workplace,
+          jobIds: scanning ? [] : undefined,
+        };
+      }
+      case "discovery.rank": {
+        const draft = portfolioDefaults(
+          (o.portfolioDraft || {}) as unknown as Portfolio,
+        );
+        const settings = o.settings as unknown as Settings;
+        const hasResume =
+          !!settings.masterResume?.url ||
+          !!draft.resume?.url ||
+          masterCvText(draft).trim().length >= 40;
+        if (!hasResume)
+          throw new BadRequestException(
+            "Upload your Master Resume before ranking jobs.",
+          );
+        const profile = o.profile as unknown as Profile;
+        const modes = o.modes as unknown as CareerMode[];
+        await this.rematch(profile, modes);
+        await this.refreshCvFit(40);
+        const apps = await db.application.findMany({
+          where: { appliedAt: { not: null } },
+          select: { jobId: true },
+        });
+        const applied = new Set(apps.map((a) => a.jobId));
+        const jobs = await db.job.findMany({
+          where: { active: true, hidden: false },
+        });
+        const ranked = rankDiscoverJobs(
+          jobs.map((j) => ({
+            ...(j.payload as unknown as Job),
+            id: j.id,
+            active: j.active,
+            viewed: j.viewed,
+            hidden: j.hidden,
+            discoveredAt: j.discoveredAt.toISOString(),
+          })),
+          {
+            modeId: d.modeId || modes[0]?.id || "fullstack",
+            workplace: d.workplace as WorkplaceType,
+            title: d.title,
+            appliedJobIds: applied,
+            limit: 10,
+          },
+        );
+        return {
+          ok: true,
+          jobIds: ranked.map((j) => j.id),
+          title: d.title,
+          workplace: d.workplace,
+        };
+      }
     }
     await db.auditLog.create({
       data: { action, metadata: json({ recordId: d.id || null }) },
@@ -844,5 +1183,63 @@ export class AppService {
           ),
         },
       });
+  }
+
+  /** Gemini/rule CV-fit scores for the top active jobs (AI budget conscious). */
+  async refreshCvFit(limit = 20) {
+    const owner = await this.owner();
+    const draft = portfolioDefaults(
+      (owner.portfolioDraft || {}) as unknown as Portfolio,
+    );
+    const cvText = masterCvText(draft);
+    if (cvText.trim().length < 40) return;
+    const modes = owner.modes as unknown as CareerMode[];
+    const jobs = await db.job.findMany({
+      where: { active: true, hidden: false },
+      orderBy: { discoveredAt: "desc" },
+      take: limit,
+    });
+    const fitSchema = z.object({
+      score: z.number(),
+      reasons: z.array(z.string()),
+      gaps: z.array(z.string()),
+      strengths: z.array(z.string()),
+      method: z.string().optional(),
+    });
+    for (const job of jobs) {
+      const payload = job.payload as unknown as Job;
+      try {
+        const fit = (await aiRequest(
+          "/v1/jobs/fit",
+          {
+            cvText,
+            job: {
+              title: payload.title,
+              company: payload.company,
+              description: payload.description,
+              technologies: payload.technologies,
+            },
+            useAi: true,
+          },
+          fitSchema,
+        )) as CvFit;
+        const matches = { ...(payload.matches || {}) };
+        for (const mode of modes) {
+          const base = matches[mode.id] || {
+            score: 0,
+            eligibility: "Needs verification" as const,
+            reasons: [],
+            gaps: [],
+          };
+          matches[mode.id] = { ...base, cvFit: fit };
+        }
+        await db.job.update({
+          where: { id: job.id },
+          data: { payload: json({ ...payload, matches }) },
+        });
+      } catch {
+        // Keep keyword scores if AI/fit is unavailable.
+      }
+    }
   }
 }

@@ -283,6 +283,7 @@ export function PublicPortfolio({ preview = false }: { preview?: boolean }) {
         <nav>
           {visible("work") && <a href="#work">Selected work</a>}
           {visible("about") && <a href="#about">About</a>}
+          {visible("education") && <a href="#education">Education</a>}
           {visible("contact") && (
             <a href="#contact">
               Let’s talk <ArrowUpRight size={13} />
@@ -464,6 +465,39 @@ export function PublicPortfolio({ preview = false }: { preview?: boolean }) {
                 </article>
               ))}
             </div>
+          </section>
+        )}
+        {visible("education") && (
+          <section
+            id="education"
+            className="portfolio-section"
+            style={order("education")}
+          >
+            <div className="section-label">EDUCATION</div>
+            <h2>Academic foundation.</h2>
+            <div className="portfolio-experience">
+              {(p.education || []).map((item) => (
+                <article key={item.id}>
+                  <span>
+                    {[item.start, item.end].filter(Boolean).join(" — ")}
+                  </span>
+                  <h3>
+                    {item.degree}
+                    {item.field ? ` in ${item.field}` : ""}
+                  </h3>
+                  <h4>
+                    {item.school}
+                    {item.location ? ` · ${item.location}` : ""}
+                  </h4>
+                  {item.highlights && <p>{item.highlights}</p>}
+                </article>
+              ))}
+            </div>
+            {!p.education?.length && (
+              <p className="portfolio-section-copy">
+                Education details will appear here.
+              </p>
+            )}
           </section>
         )}
         {visible("resume") && (

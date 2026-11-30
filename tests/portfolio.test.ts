@@ -10,8 +10,18 @@ test("existing portfolio records receive backward-compatible design defaults", (
   const p = portfolioDefaults(emptyState().portfolio);
   assert.equal(p.layout, "studio");
   assert.equal(p.motion, "subtle");
-  assert.equal(p.sectionOrder?.length, 5);
+  assert.equal(p.sectionOrder?.length, 6);
+  assert.ok(p.sectionOrder?.includes("education"));
   assert.deepEqual(p.certifications, []);
+  assert.deepEqual(p.education, []);
+});
+test("legacy five-section portfolios gain an education section", () => {
+  const p = portfolioDefaults({
+    ...emptyState().portfolio,
+    sectionOrder: ["work", "about", "resume", "certifications", "contact"],
+  });
+  assert.equal(p.sectionOrder?.length, 6);
+  assert.equal(p.sectionOrder?.[2], "education");
 });
 test("live product URL takes precedence over its repository fallback", () => {
   const p = {
