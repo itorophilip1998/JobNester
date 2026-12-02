@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Controller,
   Get,
   Param,
@@ -13,9 +14,19 @@ import type { Request, Response } from "express";
 import { db } from "../../common/prisma.js";
 import { extractCv } from "../../documents/portfolio-import.js";
 import { documentResponse } from "../../documents/document-response.js";
+import { structuredDocumentResponse } from "../../documents/structured-document.js";
+import { uploadAsset } from "../assets/assets.js";
+import {
+  applyBoldTerms,
+  structuredFromPlainText,
+  type StructuredResume,
+} from "@jobnester/core";
+import { AppService } from "../workspace/workspace.service.js";
 
 @Controller("api")
 export class ResumesController {
+  constructor(private readonly workspace: AppService) {}
+
   @Post("resume/import")
   @UseInterceptors(
     FileInterceptor("file", {
@@ -27,6 +38,37 @@ export class ResumesController {
   )
   async import(@UploadedFile() file: Express.Multer.File) {
     return { text: await extractCv(file), reviewRequired: true };
+  }
+
+  @Post("resume-library/upload")
+  @UseInterceptors(
+    FileInterceptor("file", {
+      limits: { fileSize: 5 * 1024 * 1024, files: 1, fields: 0 },
+      fileFilter(_req, file, cb) {
+        cb(null, /\.(txt|pdf|docx)$/i.test(file.originalname));
+      },
+    }),
+  )
+  async uploadLibrary(
+    @UploadedFile() file: Express.Multer.File,
+    @Req() req: Request,
+  ) {
+    if (!file) throw new BadRequestException("Choose a resume file to upload.");
+    const text = await extractCv(file);
+    if (text.trim().length < 40)
+      throw new BadRequestException(
+        "Could not read enough text from that resume.",
+      );
+    const upload = await uploadAsset(file);
+    const makeDefault =
+      String(req.query.default || "") === "1" ||
+      String(req.query.default || "") === "true";
+    return this.workspace.action("resumeLibrary.create", {
+      name: file.originalname || "Resume",
+      sourceUrl: upload.url,
+      plainText: text,
+      makeDefault,
+    });
   }
 
   @Get("resumes/:id/download")
@@ -41,6 +83,50 @@ export class ResumesController {
       req.query.kind === "cover" ? r.coverLetter : r.content,
       String(req.query.format),
       r.name,
+    );
+  }
+
+  @Get("studio/drafts/:id/download")
+  async downloadDraft(
+    @Param("id") id: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const draft = await db.studioDraft.findUniqueOrThrow({ where: { id } });
+    const structured = (draft.structuredJson ||
+      structuredFromPlainText(draft.plainText)) as StructuredResume;
+    const boldTerms = Array.isArray(draft.boldTerms)
+      ? draft.boldTerms.map(String)
+      : [];
+    await structuredDocumentResponse(
+      res,
+      applyBoldTerms(structured, boldTerms),
+      String(req.query.format || "pdf"),
+      draft.name,
+    );
+  }
+
+  @Get("public/studio/:token")
+  async publicStudio(
+    @Param("token") token: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const draft = await db.studioDraft.findFirst({
+      where: { shareToken: token, publishedAt: { not: null } },
+    });
+    if (!draft) throw new BadRequestException("This resume link is invalid.");
+    const structured = (draft.structuredJson ||
+      structuredFromPlainText(draft.plainText)) as StructuredResume;
+    const boldTerms = Array.isArray(draft.boldTerms)
+      ? draft.boldTerms.map(String)
+      : [];
+    res.setHeader("Cache-Control", "public, max-age=120");
+    await structuredDocumentResponse(
+      res,
+      applyBoldTerms(structured, boldTerms),
+      String(req.query.format || "pdf"),
+      draft.name,
     );
   }
 }

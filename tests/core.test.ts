@@ -10,6 +10,16 @@ import {
   fingerprint,
   applyTransition,
   rankDiscoverJobs,
+  buildExternalJobSearchLinks,
+  isAllowedGeminiModel,
+  ALLOWED_GEMINI_MODELS,
+  isAiProvider,
+  isAllowedAiModel,
+  modelsForProvider,
+  structuredFromPlainText,
+  plainTextFromStructured,
+  applyBoldTerms,
+  markdownFromStructured,
   type Job,
   type Profile,
   type Application,
@@ -352,7 +362,7 @@ test("junior titles rank below an otherwise identical senior position", () =>
   ));
 test("rankDiscoverJobs returns top remote matches and skips applied", () => {
   const remote = matchAll(
-    { ...job, id: "r1", workplaceType: "remote", title: "Full Stack Engineer" },
+    { ...job, id: "r1", workplaceType: "remote", title: "Fullstack Engineer" },
     profile,
     modes,
   );
@@ -362,24 +372,104 @@ test("rankDiscoverJobs returns top remote matches and skips applied", () => {
       id: "h1",
       workplaceType: "hybrid",
       remote: true,
-      title: "Full Stack Engineer",
+      title: "Fullstack Engineer",
     },
     profile,
     modes,
   );
   const applied = matchAll(
-    { ...job, id: "a1", workplaceType: "remote", title: "Full Stack Engineer" },
+    { ...job, id: "a1", workplaceType: "remote", title: "Fullstack Engineer" },
     profile,
     modes,
   );
   const ranked = rankDiscoverJobs([remote, hybrid, applied], {
     modeId: modes[0].id,
     workplace: "remote",
-    title: "Full Stack Engineer",
+    title: "Fullstack Engineer",
+    postedWithin: "any",
     appliedJobIds: new Set(["a1"]),
     limit: 10,
   });
   assert.ok(ranked.every((j) => j.id !== "a1"));
   assert.ok(ranked.some((j) => j.id === "r1"));
   assert.ok(ranked.some((j) => j.id === "h1"));
+});
+test("rankDiscoverJobs filters by postedWithin window", () => {
+  const now = Date.parse("2026-12-01T12:00:00.000Z");
+  const fresh = matchAll(
+    {
+      ...job,
+      id: "fresh",
+      title: "Fullstack Engineer",
+      workplaceType: "remote",
+      postedAt: new Date(now - 2 * 3600000).toISOString(),
+    },
+    profile,
+    modes,
+  );
+  const stale = matchAll(
+    {
+      ...job,
+      id: "stale",
+      title: "Fullstack Engineer",
+      workplaceType: "remote",
+      postedAt: new Date(now - 10 * 86400000).toISOString(),
+    },
+    profile,
+    modes,
+  );
+  const ranked = rankDiscoverJobs([fresh, stale], {
+    modeId: modes[0].id,
+    workplace: "remote",
+    title: "Fullstack Engineer",
+    postedWithin: "7d",
+    limit: 10,
+    now,
+  });
+  assert.deepEqual(
+    ranked.map((j) => j.id),
+    ["fresh"],
+  );
+});
+test("buildExternalJobSearchLinks includes LinkedIn Indeed Jobright Fullstack", () => {
+  const links = buildExternalJobSearchLinks({
+    title: "Frontend Engineer",
+    workplace: "remote",
+    prompt: "React TypeScript",
+  });
+  assert.equal(links.length, 4);
+  assert.ok(links.every((l) => /^https:\/\//.test(l.href)));
+  assert.deepEqual(
+    links.map((l) => l.label),
+    ["LinkedIn", "Indeed", "Jobright", "Fullstack"],
+  );
+});
+test("isAllowedGeminiModel allowlists supported Gemini models only", () => {
+  assert.ok(isAllowedGeminiModel("gemini-2.0-flash"));
+  assert.ok(ALLOWED_GEMINI_MODELS.includes("gemini-2.5-pro"));
+  assert.equal(isAllowedGeminiModel("gpt-4o"), false);
+  assert.equal(isAllowedGeminiModel(""), false);
+});
+test("multi-provider AI catalog exposes gemini openai anthropic models", () => {
+  assert.ok(isAiProvider("openai"));
+  assert.ok(isAllowedAiModel("openai", "gpt-4o-mini"));
+  assert.ok(isAllowedAiModel("anthropic", "claude-3-5-haiku-latest"));
+  assert.equal(isAllowedAiModel("gemini", "gpt-4o"), false);
+  assert.ok(modelsForProvider("gemini").length >= 2);
+});
+test("structured resume helpers preserve sections and bold terms", () => {
+  const doc = structuredFromPlainText(
+    "Ada Lovelace\n\nSUMMARY\nBuilder of analytical engines.\n\nSKILLS\nMathematics, programming\n",
+  );
+  assert.equal(doc.title, "Ada Lovelace");
+  assert.ok(doc.sections.some((s) => /summary/i.test(s.heading)));
+  const bolded = applyBoldTerms(doc, ["Mathematics"]);
+  const md = markdownFromStructured(bolded);
+  assert.match(md, /\*\*Mathematics\*\*/);
+  assert.match(plainTextFromStructured(bolded), /Mathematics/);
+});
+test("emptyState includes resume library fields", () => {
+  const s = emptyState();
+  assert.ok(Array.isArray(s.resumeLibrary));
+  assert.ok(Array.isArray(s.studioDrafts));
 });

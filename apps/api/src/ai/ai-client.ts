@@ -1,5 +1,14 @@
 import "../config/index.js";
 import { z } from "zod";
+import { db } from "../common/prisma.js";
+import { unseal } from "../common/security.js";
+import {
+  defaultModelForProvider,
+  isAiProvider,
+  isAllowedAiModel,
+  type AiProvider,
+  type Settings,
+} from "@jobnester/core";
 
 export const resumeResponse = z.object({
   content: z.string().min(1),
@@ -19,6 +28,69 @@ export const interviewResponse = z.object({
   systemDesign: z.string(),
   answerOutline: z.string(),
 });
+
+function resolveSettingsProvider(settings: Settings): AiProvider {
+  if (settings.aiProvider && isAiProvider(settings.aiProvider))
+    return settings.aiProvider;
+  if (settings.geminiModel) return "gemini";
+  return "gemini";
+}
+
+function resolveSettingsModel(settings: Settings, provider: AiProvider): string {
+  const candidate = settings.aiModel || settings.geminiModel || "";
+  if (candidate && isAllowedAiModel(provider, candidate)) return candidate;
+  return defaultModelForProvider(provider);
+}
+
+export async function resolveOwnerAiCreds(): Promise<{
+  provider?: string;
+  apiKey?: string;
+  model?: string;
+}> {
+  const [owner, integration] = await Promise.all([
+    db.owner.findFirst({ select: { settings: true } }),
+    db.integration.findUnique({ where: { provider: "llm" } }),
+  ]);
+  // Migrate legacy gemini Integration rows if present.
+  const legacy =
+    integration ||
+    (await db.integration.findUnique({ where: { provider: "gemini" } }));
+  const settings = (owner?.settings || {}) as Settings;
+  let provider = resolveSettingsProvider(settings);
+  let model = resolveSettingsModel(settings, provider);
+  let apiKey: string | undefined;
+  if (legacy?.encryptedTokens) {
+    try {
+      const sealed = unseal<{
+        apiKey?: string;
+        provider?: string;
+      }>(legacy.encryptedTokens);
+      if (sealed.apiKey?.trim()) apiKey = sealed.apiKey.trim();
+      if (sealed.provider && isAiProvider(sealed.provider))
+        provider = sealed.provider;
+    } catch {
+      /* ignore corrupt seal */
+    }
+  }
+  if (!isAllowedAiModel(provider, model))
+    model = defaultModelForProvider(provider);
+  return {
+    provider,
+    ...(apiKey ? { apiKey } : {}),
+    model,
+  };
+}
+
+export async function ownerAiConfigured(): Promise<boolean> {
+  const creds = await resolveOwnerAiCreds();
+  if (creds.apiKey) return true;
+  try {
+    return (await aiCapabilities()).llmConfigured;
+  } catch {
+    return false;
+  }
+}
+
 export async function aiRequest<T>(
   path: string,
   body: unknown,
@@ -31,6 +103,11 @@ export async function aiRequest<T>(
   const origin = (
     process.env.AI_SERVICE_URL || "http://localhost:8000"
   ).replace(/\/$/, "");
+  const creds = await resolveOwnerAiCreds();
+  const payload =
+    body && typeof body === "object" && !Array.isArray(body)
+      ? { ...(body as Record<string, unknown>), ...creds }
+      : body;
   let response: Response;
   try {
     response = await fetch(`${origin}${path}`, {
@@ -39,7 +116,7 @@ export async function aiRequest<T>(
         "Content-Type": "application/json",
         Authorization: `Bearer ${process.env.AI_SERVICE_TOKEN}`,
       },
-      body: JSON.stringify(body),
+      body: JSON.stringify(payload),
       signal: AbortSignal.timeout(55000),
     });
   } catch {

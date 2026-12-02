@@ -1,6 +1,6 @@
 from fastapi import HTTPException
 
-from app.config import gemini_configured
+from app.config import llm_configured
 from app.schemas import InterviewRequest
 from app.services.gemini import gemini_json
 
@@ -26,7 +26,7 @@ async def prepare_interview(data: InterviewRequest):
         "answerOutline": "\n\n".join(e.text for e in profile.evidence[:2])
         or "Add and review your experience to prepare evidence-based answers.",
     }
-    if not gemini_configured():
+    if not llm_configured(data.provider, data.apiKey, data.model):
         return fallback
     try:
         result = await gemini_json(
@@ -46,6 +46,9 @@ async def prepare_interview(data: InterviewRequest):
                     for e in profile.evidence[:6]
                 ],
             },
+            api_key=data.apiKey,
+            model=data.model,
+            provider=data.provider,
         )
         questions = result.get("questions")
         if not isinstance(questions, list) or len(questions) < 3:

@@ -1,6 +1,12 @@
 from pydantic import BaseModel, Field
 
 
+class AiCreds(BaseModel):
+    apiKey: str | None = Field(default=None, max_length=500)
+    model: str | None = Field(default=None, max_length=100)
+    provider: str | None = Field(default=None, max_length=40)
+
+
 class Evidence(BaseModel):
     id: str = Field(min_length=1, max_length=200)
     text: str = Field(min_length=1, max_length=10000)
@@ -34,19 +40,19 @@ class Mode(BaseModel):
     keywords: list[str] = Field(max_length=50)
 
 
-class GenerateRequest(BaseModel):
+class GenerateRequest(AiCreds):
     profile: Profile
     job: Job
     mode: Mode
     useAi: bool = False
 
 
-class InterviewRequest(BaseModel):
+class InterviewRequest(AiCreds):
     profile: Profile
     job: Job
 
 
-class ComposeRequest(BaseModel):
+class ComposeRequest(AiCreds):
     profile: Profile
     job: Job
     mode: Mode
@@ -68,6 +74,6 @@ class ComposeResponse(BaseModel):
     method: str
 
 
-class PortfolioImportRequest(BaseModel):
+class PortfolioImportRequest(AiCreds):
     text: str = Field(min_length=20, max_length=100000)
     useAi: bool = False

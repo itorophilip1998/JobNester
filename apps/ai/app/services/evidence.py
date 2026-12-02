@@ -1,12 +1,12 @@
 from fastapi import HTTPException
 
-from app.config import gemini_configured
+from app.config import llm_configured
 from app.schemas import GenerateRequest
 from app.services.gemini import gemini_json
 
 
 async def choose_evidence(data: GenerateRequest) -> list[str] | None:
-    if not data.useAi or not gemini_configured():
+    if not data.useAi or not llm_configured(data.provider, data.apiKey, data.model):
         return None
     evidence = data.profile.evidence[:50]
     result = await gemini_json(
@@ -29,6 +29,9 @@ async def choose_evidence(data: GenerateRequest) -> list[str] | None:
                 for e in evidence
             ],
         },
+        api_key=data.apiKey,
+        model=data.model,
+        provider=data.provider,
     )
     ids = result.get("evidenceIds")
     allowed = {e.id for e in evidence}

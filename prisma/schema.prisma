@@ -156,3 +156,30 @@ model Asset {
  originalName String
  createdAt DateTime @default(now())
 }
+model ResumeLibraryItem {
+ id String @id @default(cuid())
+ name String
+ sourceUrl String @default("")
+ plainText String @default("")
+ structuredJson Json
+ isDefault Boolean @default(false)
+ createdAt DateTime @default(now())
+ updatedAt DateTime @updatedAt
+ drafts StudioDraft[]
+ @@index([isDefault])
+}
+model StudioDraft {
+ id String @id @default(cuid())
+ libraryResumeId String?
+ libraryResume ResumeLibraryItem? @relation(fields:[libraryResumeId],references:[id],onDelete:SetNull)
+ name String
+ jdUrl String @default("")
+ jdText String @default("")
+ boldTerms Json
+ plainText String
+ structuredJson Json
+ shareToken String? @unique
+ publishedAt DateTime?
+ createdAt DateTime @default(now())
+ updatedAt DateTime @updatedAt
+}

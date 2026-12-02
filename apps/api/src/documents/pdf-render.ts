@@ -82,6 +82,10 @@ function pdfkitFallback(text: string): Promise<Buffer> {
   });
 }
 
+export async function renderPdfFromHtml(html: string): Promise<Buffer | null> {
+  return playwrightPdf(html);
+}
+
 export async function renderPdf(title: string, text: string): Promise<Buffer> {
   const html = documentHtml(title, text);
   return (await playwrightPdf(html)) || pdfkitFallback(text);

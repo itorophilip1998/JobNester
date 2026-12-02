@@ -1,6 +1,6 @@
 from fastapi import HTTPException
 
-from app.config import gemini_configured
+from app.config import llm_configured
 from app.services.gemini import gemini_json
 
 WORKPLACES = {"remote", "hybrid", "onsite"}
@@ -36,10 +36,20 @@ def rule_search_intent(prompt: str, title: str, workplace: str) -> dict:
 
 
 async def search_intent(
-    prompt: str, title: str = "Full Stack Engineer", workplace: str = "remote", use_ai: bool = True
+    prompt: str,
+    title: str = "Full Stack Engineer",
+    workplace: str = "remote",
+    use_ai: bool = True,
+    api_key: str | None = None,
+    model: str | None = None,
+    provider: str | None = None,
 ) -> dict:
     base = rule_search_intent(prompt, title, workplace)
-    if not use_ai or not gemini_configured() or not (prompt or "").strip():
+    if (
+        not use_ai
+        or not llm_configured(provider, api_key, model)
+        or not (prompt or "").strip()
+    ):
         return base
     try:
         result = await gemini_json(
@@ -53,6 +63,9 @@ async def search_intent(
                 "defaultTitle": title,
                 "defaultWorkplace": workplace,
             },
+            api_key=api_key,
+            model=model,
+            provider=provider,
         )
         wp = str(result.get("workplace") or base["workplace"]).lower()
         if wp not in WORKPLACES:

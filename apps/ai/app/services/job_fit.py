@@ -1,6 +1,6 @@
 from fastapi import HTTPException
 
-from app.config import gemini_configured
+from app.config import llm_configured
 from app.services.gemini import gemini_json
 from app.services.text import normalized
 
@@ -22,9 +22,16 @@ def rule_fit(cv_text: str, job: dict) -> dict:
     }
 
 
-async def job_fit(cv_text: str, job: dict, use_ai: bool = True) -> dict:
+async def job_fit(
+    cv_text: str,
+    job: dict,
+    use_ai: bool = True,
+    api_key: str | None = None,
+    model: str | None = None,
+    provider: str | None = None,
+) -> dict:
     base = rule_fit(cv_text, job)
-    if not use_ai or not gemini_configured():
+    if not use_ai or not llm_configured(provider, api_key, model):
         return base
     try:
         result = await gemini_json(
@@ -42,6 +49,9 @@ async def job_fit(cv_text: str, job: dict, use_ai: bool = True) -> dict:
                     "technologies": (job.get("technologies") or [])[:40],
                 },
             },
+            api_key=api_key,
+            model=model,
+            provider=provider,
         )
         score = result.get("score")
         try:
