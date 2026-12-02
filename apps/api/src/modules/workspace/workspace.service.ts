@@ -132,8 +132,28 @@ async function sourcesForDiscoveryCrawl(opts: {
   prompt?: string;
   expandWithAi?: boolean;
   extraLimit?: number;
+  /** When defined, crawl only these saved sources (no curated expansion). */
+  sourceIds?: string[];
 }): Promise<{ sources: Source[]; expanded: BoardSpec[] }> {
   const rows = await db.source.findMany();
+  if (opts.sourceIds !== undefined) {
+    const wanted = new Set(opts.sourceIds);
+    const selected = rows
+      .filter((s) => wanted.has(s.id))
+      .map(
+        (s) =>
+          ({
+            id: s.id,
+            provider: s.provider as Source["provider"],
+            board: s.board,
+            company: s.company,
+            enabled: s.enabled,
+            lastRun: s.lastRun?.toISOString() || null,
+            lastError: s.lastError,
+          }) satisfies Source,
+      );
+    return { sources: selected, expanded: [] };
+  }
   const enabled = rows.filter((s) => s.enabled);
   const mappedEnabled = enabled.map(
     (s) =>
@@ -499,6 +519,7 @@ const schemas: Record<string, z.ZodType> = {
     prompt: z.string().max(4000).default(""),
     postedWithin: postedWithin.default("7d"),
     modeId: id.optional(),
+    sourceIds: z.array(id).max(120).optional(),
   }),
   "discovery.keep": z.object({
     jobs: z.array(discoveryPosting).min(1).max(DISCOVER_STUDIO_BATCH_LIMIT),
@@ -1553,18 +1574,39 @@ export class AppService {
             (o.settings as unknown as Settings).discoveryTitle || "",
         });
         if (!resolved.sources.length) {
-          throw new BadRequestException(
-            resolved.note ||
+          return {
+            ok: false,
+            added: [],
+            count: 0,
+            sources: [],
+            note:
+              resolved.note ||
               "Could not turn that into a crawlable employer source. Try a Greenhouse, Lever, or Ashby board URL.",
-          );
+            method: resolved.method || "error",
+          };
         }
         const added = await upsertBoardSpecs(resolved.sources, true);
+        const keys = new Set(
+          resolved.sources.map(
+            (s) => `${s.provider}:${s.board}`.toLowerCase(),
+          ),
+        );
+        const saved = (await db.source.findMany()).filter((s) =>
+          keys.has(`${s.provider}:${s.board}`.toLowerCase()),
+        );
         return {
           ok: true,
           added,
-          count: added.length,
+          count: added.length || saved.length,
           note: resolved.note,
           method: resolved.method,
+          sources: saved.map((s) => ({
+            id: s.id,
+            company: s.company,
+            provider: s.provider,
+            board: s.board,
+            enabled: s.enabled,
+          })),
         };
       }
       case "source.suggest": {
@@ -2145,16 +2187,22 @@ export class AppService {
             }),
           },
         });
-        const seededSources = await ensureStarterSources();
+        const seededSources =
+          d.sourceIds !== undefined ? 0 : await ensureStarterSources();
         const { sources, expanded } = await sourcesForDiscoveryCrawl({
           title,
           prompt: d.prompt || "",
           expandWithAi: false,
           extraLimit: 16,
+          sourceIds: d.sourceIds,
         });
         if (!sources.length) {
           throw new BadRequestException(
-            "No employer sources available. Add boards in Settings or generate AI sources.",
+            d.sourceIds !== undefined
+              ? d.sourceIds.length === 0
+                ? "Select at least one employer source before searching."
+                : "None of the selected sources were found. Refresh and try again."
+              : "No employer sources available. Add boards in Discover or Settings.",
           );
         }
         const existingJobs = await db.job.findMany({
@@ -2518,6 +2566,24 @@ export class AppService {
         method: "parsed" as const,
       };
     }
+    let aggregatorHost = "";
+    try {
+      aggregatorHost = new URL(
+        /^https?:\/\//i.test(url) ? url : `https://${url}`,
+      ).hostname.replace(/^www\./, "");
+    } catch {
+      aggregatorHost = "";
+    }
+    if (aggregatorHost && isAggregatorHost(aggregatorHost)) {
+      const brand = humanizeBoard(aggregatorHost.split(".")[0] || "that site");
+      return {
+        sources: [] as BoardSpec[],
+        note:
+          `Recognized ${brand} from the URL — JobNester can’t crawl ${brand} job feeds. ` +
+          "Open a role on that site, then paste the company’s Greenhouse, Lever, or Ashby apply link instead.",
+        method: "unsupported",
+      };
+    }
     try {
       const resolved = await aiRequest(
         "/v1/jobs/resolve-source",
@@ -2554,19 +2620,9 @@ export class AppService {
       /* fall through */
     }
     try {
-      const host = new URL(
+      const host = aggregatorHost || new URL(
         /^https?:\/\//i.test(url) ? url : `https://${url}`,
       ).hostname.replace(/^www\./, "");
-      if (isAggregatorHost(host)) {
-        const existing = await db.source.findMany({
-          select: { provider: true, board: true },
-        });
-        return {
-          sources: boardsNotIn(CURATED_BOARDS, existing, 3),
-          note: "Aggregator URLs aren’t direct ATS feeds — mapped to crawlable employer boards.",
-          method: "suggested",
-        };
-      }
       const guess = host.split(".")[0].replace(/[^a-zA-Z0-9_-]/g, "");
       if (guess) {
         return {

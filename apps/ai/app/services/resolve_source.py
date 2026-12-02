@@ -20,10 +20,13 @@ Return ONLY JSON:
 Rules:
 - board = ATS board slug only (letters, numbers, _ or -). Never a full URL or job id.
 - If the URL is Greenhouse/Lever/Ashby, extract the board slug and a clean company name.
-- If the URL is LinkedIn, Indeed, Jobright, Provn, Workday, or a generic company careers page, do NOT invent fake board slugs.
-  Instead suggest 1–3 real companies that use Greenhouse/Lever/Ashby and are relevant to the role/domain in the URL or title hint.
-- Prefer well-known tech employers with known public boards when mapping aggregators.
-- note should briefly explain what you did (e.g. "Mapped Jobright to crawlable employer boards").
+- If the URL is an aggregator (LinkedIn, Indeed, Jobright, Glassdoor, Provn, etc.):
+  return sources=[] and a clear note that names the product from the domain
+  (e.g. “Jobright”) and explains JobNester can only crawl Greenhouse/Lever/Ashby boards.
+  Do NOT invent unrelated employer boards as a substitute.
+- For a normal company careers page that isn’t Greenhouse/Lever/Ashby, you may suggest
+  at most one real public board for that same company if you know it; otherwise sources=[].
+- note should briefly explain what you did.
 - Never return linkedin/indeed/jobright as provider.
 """
 
@@ -139,10 +142,27 @@ def _humanize(slug: str) -> str:
         "scaleai": "Scale AI",
         "perplexity-ai": "Perplexity",
         "huggingface": "Hugging Face",
+        "jobright": "Jobright",
+        "linkedin": "LinkedIn",
+        "indeed": "Indeed",
+        "glassdoor": "Glassdoor",
+        "ziprecruiter": "ZipRecruiter",
+        "wellfound": "Wellfound",
+        "levels": "Levels.fyi",
+        "provn": "Provn",
     }
     if slug.lower() in known:
         return known[slug.lower()]
     return re.sub(r"[-_]+", " ", slug).strip().title()
+
+
+def _brand_from_url(url: str) -> str:
+    try:
+        host = (urlparse(url).hostname or "").lower().replace("www.", "")
+    except Exception:
+        return "That site"
+    label = host.split(".")[0] if host else ""
+    return _humanize(label) if label else "That site"
 
 
 def _normalize_sources(rows: list[Any], limit: int = 3) -> list[dict[str, str]]:
@@ -199,14 +219,22 @@ async def resolve_source(data: dict[str, Any]) -> dict[str, Any]:
             )
             if isinstance(result, dict):
                 sources = _normalize_sources(result.get("sources") or [], 3)
+                note = str(result.get("note") or "").strip()[:400]
+                method = str(result.get("method") or "mapped")
+                # Aggregators must not become a dump of unrelated employer boards.
+                if AGGREGATOR_HOSTS.search(url):
+                    brand = _brand_from_url(url)
+                    return {
+                        "sources": [],
+                        "note": note
+                        or (
+                            f"Recognized {brand} from the URL — JobNester can’t crawl "
+                            f"{brand} directly. Open a listing there, then paste the "
+                            "company’s Greenhouse, Lever, or Ashby apply link."
+                        ),
+                        "method": "unsupported",
+                    }
                 if sources:
-                    note = str(result.get("note") or "").strip()[:400]
-                    method = str(result.get("method") or "mapped")
-                    if AGGREGATOR_HOSTS.search(url) and not note:
-                        note = (
-                            "Job boards like LinkedIn/Indeed/Jobright aren’t direct "
-                            "ATS feeds — mapped to crawlable employer boards."
-                        )
                     return {
                         "sources": sources,
                         "note": note
@@ -216,15 +244,17 @@ async def resolve_source(data: dict[str, Any]) -> dict[str, Any]:
         except Exception:
             pass
 
-    # Heuristic fallbacks for aggregators / unknown careers pages.
+    # Aggregators: name from domain, do not invent unrelated boards.
     if AGGREGATOR_HOSTS.search(url):
+        brand = _brand_from_url(url)
         return {
-            "sources": FALLBACK_BY_HINT[:3],
+            "sources": [],
             "note": (
-                "Couldn’t map that aggregator URL directly — added crawlable "
-                "employer boards instead. Generate more from Settings anytime."
+                f"Recognized {brand} from the URL — JobNester can’t crawl {brand} "
+                "job feeds. Open a role on that site, then paste the company’s "
+                "Greenhouse, Lever, or Ashby careers/apply link instead."
             ),
-            "method": "suggested",
+            "method": "unsupported",
         }
 
     host = (urlparse(url).hostname or "employer").replace("www.", "")

@@ -5,6 +5,7 @@ import {
   ArrowUpRight,
   BriefcaseBusiness,
   CalendarDays,
+  ExternalLink,
   MapPin,
   MessageSquare,
   Plus,
@@ -247,42 +248,53 @@ export function ApplicationsPanel({
       {listRows.length ? (
         <div className="app-job-grid">
           {listRows.map(({ app, job }) => (
-            <button
-              type="button"
-              key={app.id}
-              className="app-job-card"
-              onClick={() => onOpenApplication(job)}
-            >
-              <div className="app-job-card-head">
-                <span className="mini-company">{initials(job.company)}</span>
-                <div>
-                  <span className="company-label">{job.company}</span>
-                  <h3>{job.title}</h3>
+            <article key={app.id} className="app-job-card">
+              <button
+                type="button"
+                className="app-job-card-main"
+                onClick={() => onOpenApplication(job)}
+              >
+                <div className="app-job-card-head">
+                  <span className="mini-company">{initials(job.company)}</span>
+                  <div>
+                    <span className="company-label">{job.company}</span>
+                    <h3>{job.title}</h3>
+                  </div>
+                  <Badge tone="purple">{app.stage}</Badge>
                 </div>
-                <Badge tone="purple">{app.stage}</Badge>
-              </div>
-              <div className="app-job-card-meta">
-                <span>
-                  <MapPin size={12} aria-hidden="true" />
-                  {job.location}
-                </span>
-                {app.followUp && (
+                <div className="app-job-card-meta">
                   <span>
-                    <CalendarDays size={12} aria-hidden="true" />
-                    Follow up {new Date(app.followUp).toLocaleDateString()}
+                    <MapPin size={12} aria-hidden="true" />
+                    {job.location}
                   </span>
-                )}
-                {app.appliedAt && (
-                  <span>
-                    Applied {new Date(app.appliedAt).toLocaleDateString()}
-                  </span>
-                )}
-              </div>
-              <div className="app-job-card-foot">
-                <span>Open application</span>
-                <ArrowUpRight size={14} aria-hidden="true" />
-              </div>
-            </button>
+                  {app.followUp && (
+                    <span>
+                      <CalendarDays size={12} aria-hidden="true" />
+                      Follow up {new Date(app.followUp).toLocaleDateString()}
+                    </span>
+                  )}
+                  {app.appliedAt && (
+                    <span>
+                      Applied {new Date(app.appliedAt).toLocaleDateString()}
+                    </span>
+                  )}
+                </div>
+                <div className="app-job-card-foot">
+                  <span>Open application</span>
+                  <ArrowUpRight size={14} aria-hidden="true" />
+                </div>
+              </button>
+              {app.studioDraftId ? (
+                <a
+                  className="app-job-card-resume"
+                  href={`/studio?draft=${encodeURIComponent(app.studioDraftId)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <ExternalLink size={12} aria-hidden="true" /> View resume
+                </a>
+              ) : null}
+            </article>
           ))}
         </div>
       ) : (

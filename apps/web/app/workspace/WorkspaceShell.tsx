@@ -425,7 +425,40 @@ export default function Workspace({
           const applied = new Set(
             next.applications.filter((a) => a.appliedAt).map((a) => a.jobId),
           );
-          const ranked = rankDiscoverJobs(next.jobs, {
+          const sourceIds = Array.isArray(data.sourceIds)
+            ? (data.sourceIds as string[])
+            : null;
+          if (sourceIds && !sourceIds.length)
+            throw Error("Select at least one employer source before searching.");
+          const selectedSources = sourceIds
+            ? next.sources.filter((source) => sourceIds.includes(source.id))
+            : next.sources.filter((source) => source.enabled);
+          if (sourceIds && !selectedSources.length)
+            throw Error("None of the selected sources were found. Refresh and try again.");
+          const selectedCompanies = new Set(
+            selectedSources.map((source) => source.company.toLowerCase()),
+          );
+          const selectedBoards = new Set(
+            selectedSources.map(
+              (source) => `${source.provider}:${source.board}`.toLowerCase(),
+            ),
+          );
+          const pool =
+            sourceIds && selectedSources.length
+              ? next.jobs.filter((job) => {
+                  const boardKey = `${job.source}:${job.sourceId}`.toLowerCase();
+                  return (
+                    selectedCompanies.has(job.company.toLowerCase()) ||
+                    selectedBoards.has(boardKey) ||
+                    selectedSources.some(
+                      (source) =>
+                        source.board.toLowerCase() ===
+                        String(job.sourceId || "").toLowerCase(),
+                    )
+                  );
+                })
+              : next.jobs;
+          const ranked = rankDiscoverJobs(pool.length ? pool : next.jobs, {
             modeId: data.modeId || next.modes[0]?.id || "fullstack",
             workplace: data.workplace || "remote",
             title: data.title || "Fullstack Engineer",
@@ -437,7 +470,7 @@ export default function Workspace({
             ok: true,
             title: data.title || "Fullstack Engineer",
             workplace: data.workplace || "remote",
-            crawled: next.jobs.length,
+            crawled: pool.length || next.jobs.length,
             cleaned: ranked.length,
             jobs: ranked.map((j) => ({
               ...j,
@@ -1387,8 +1420,13 @@ export default function Workspace({
         >
           {selectedStudioDraftId && (
             <p className="studio-application-resume">
-              <a className="btn secondary small" href={`/studio?draft=${encodeURIComponent(selectedStudioDraftId)}`}>
-                View Studio resume
+              <a
+                className="btn secondary small"
+                href={`/studio?draft=${encodeURIComponent(selectedStudioDraftId)}`}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <ExternalLink size={14} aria-hidden="true" /> View resume
               </a>
             </p>
           )}

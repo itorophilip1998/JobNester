@@ -12,6 +12,10 @@ import {
   Mic,
   MicOff,
   Wand2,
+  RefreshCw,
+  Loader2,
+  Building2,
+  Plus,
 } from "lucide-react";
 import {
   DISCOVER_TITLE_PRESETS,
@@ -191,7 +195,21 @@ export function DiscoverJobs({
   const [pendingGenerate, setPendingGenerate] = useState<CrawlJob[] | null>(
     null,
   );
+  const [selectedSourceIds, setSelectedSourceIds] = useState<Set<string>>(
+    () =>
+      new Set(
+        (s.sources || []).filter((source) => source.enabled).map((x) => x.id),
+      ),
+  );
+  const [sourceUrl, setSourceUrl] = useState("");
+  const [addingSource, setAddingSource] = useState(false);
+  const [showAllSources, setShowAllSources] = useState(false);
   const request = useRef<{ key: string; id: string } | null>(null);
+  const knownSourceIds = useRef<Set<string>>(new Set());
+  const sources = s.sources || [];
+  const visibleSources = showAllSources ? sources : sources.slice(0, 8);
+  const allSourcesSelected =
+    sources.length > 0 && selectedSourceIds.size === sources.length;
   const batch = DEMO ? s.studioBatch : liveBatch;
   const batchActive = !!batch?.items.some(
     (item) => item.status === "queued" || item.status === "running",
@@ -225,6 +243,23 @@ export function DiscoverJobs({
   const savedSelected = selectedJobs.filter(
     (job) => job.alreadySaved || !!batchItems.get(jobKey(job))?.saved,
   );
+  const regenerableSelected = selectedJobs.filter((job) => {
+    const item = batchItems.get(jobKey(job));
+    return !!(item?.draftId || job.studioDraftId);
+  });
+  const batchReady = batch?.items.filter((i) => i.status === "ready").length ?? 0;
+  const batchWorking =
+    batch?.items.filter(
+      (i) => i.status === "queued" || i.status === "running",
+    ).length ?? 0;
+  const batchAttention =
+    batch?.items.filter(
+      (i) => i.status === "failed" || i.status === "needs-description",
+    ).length ?? 0;
+  const batchTotal = batch?.items.length ?? 0;
+  const batchPct = batchTotal
+    ? Math.round((batchReady / batchTotal) * 100)
+    : 0;
   const allSelected =
     displayJobs.length > 0 &&
     displayJobs.every((job) => selected.has(jobKey(job)));
@@ -251,7 +286,7 @@ export function DiscoverJobs({
       }
     };
     void read();
-    const timer = window.setInterval(read, batchActive ? 2500 : 15000);
+    const timer = window.setInterval(read, batchActive ? 1500 : 15000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -280,6 +315,26 @@ export function DiscoverJobs({
     }, 1400);
     return () => window.clearInterval(id);
   }, [scanning]);
+
+  // Drop removed sources; auto-select newly added boards (do not undo Unselect all).
+  useEffect(() => {
+    const ids = sources.map((source) => source.id);
+    const known = new Set(ids);
+    setSelectedSourceIds((prev) => {
+      const next = new Set([...prev].filter((id) => known.has(id)));
+      const firstLoad = knownSourceIds.current.size === 0;
+      for (const source of sources) {
+        if (knownSourceIds.current.has(source.id)) continue;
+        if (firstLoad) {
+          if (source.enabled) next.add(source.id);
+        } else {
+          next.add(source.id);
+        }
+      }
+      return next;
+    });
+    knownSourceIds.current = known;
+  }, [sources]);
 
   useEffect(() => {
     return () => {
@@ -418,8 +473,77 @@ export function DiscoverJobs({
     }
   }
 
+  function toggleSource(id: string) {
+    setSelectedSourceIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function selectAllSources() {
+    setSelectedSourceIds(new Set(sources.map((source) => source.id)));
+  }
+
+  function unselectAllSources() {
+    setSelectedSourceIds(new Set());
+  }
+
+  async function addSourceFromUrl() {
+    const url = sourceUrl.trim();
+    if (!url) {
+      notify("Paste a careers or job board URL first.");
+      return;
+    }
+    setAddingSource(true);
+    setError("");
+    try {
+      const result = await act("source.add", { url });
+      // act() already toasted transport/API failures when result is null.
+      if (!result) {
+        setError(
+          "Could not reach the API to add that source. Try again in a moment.",
+        );
+        return;
+      }
+      const added = Array.isArray(result.sources) ? result.sources : [];
+      if (!added.length && !(result.count > 0)) {
+        const reason =
+          result.note ||
+          "Could not create a source from that URL. Try a Greenhouse, Lever, or Ashby board link.";
+        setError(reason);
+        notify(reason);
+        return;
+      }
+      if (added.length) {
+        setSelectedSourceIds((prev) => {
+          const next = new Set(prev);
+          for (const source of added) if (source?.id) next.add(source.id);
+          return next;
+        });
+      }
+      setSourceUrl("");
+      notify(
+        result.note ||
+          `Added ${added[0]?.company || "employer source"} — selected for search`,
+      );
+      if (onReload) await onReload();
+    } catch (e) {
+      setError((e as Error).message);
+      notify((e as Error).message);
+    } finally {
+      setAddingSource(false);
+    }
+  }
+
   async function scan() {
     setError("");
+    if (!selectedSourceIds.size) {
+      setError("Select at least one employer source before searching.");
+      notify("Select at least one employer source before searching.");
+      return;
+    }
     setScanning(true);
     setShowResults(false);
     setShowBatchRows(false);
@@ -430,13 +554,18 @@ export function DiscoverJobs({
     setLoadLabel("Reading your search intent…");
     try {
       setLoadStep(1);
-      setLoadLabel("Crawling Greenhouse, Lever, and Ashby boards…");
+      setLoadLabel(
+        `Crawling ${selectedSourceIds.size} selected employer board${
+          selectedSourceIds.size === 1 ? "" : "s"
+        }…`,
+      );
       const crawled = await act("discovery.crawl", {
         title,
         workplace,
         prompt,
         postedWithin,
         modeId,
+        sourceIds: [...selectedSourceIds],
       });
       if (!crawled) throw Error("Could not crawl job boards.");
       setLoadStep(2);
@@ -615,7 +744,13 @@ export function DiscoverJobs({
       if (!result?.batch) throw Error("Could not start resume generation.");
       request.current = null;
       setLiveBatch(result.batch);
-      notify("Resume batch started");
+      setShowBatchRows(true);
+      setShowResults(true);
+      notify(
+        regenerate
+          ? `Regenerating ${eligible.length} resume${eligible.length === 1 ? "" : "s"}…`
+          : "Resume batch started",
+      );
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -630,6 +765,26 @@ export function DiscoverJobs({
   ) {
     setBatchAction(true);
     setError("");
+    // Optimistic: show this row as queued immediately.
+    setLiveBatch((current) =>
+      current
+        ? {
+            ...current,
+            items: current.items.map((entry) =>
+              entry.id === item.id
+                ? {
+                    ...entry,
+                    status: "queued",
+                    message: regenerate
+                      ? "Regenerating resume…"
+                      : "Queued for generation…",
+                  }
+                : entry,
+            ),
+          }
+        : current,
+    );
+    setShowBatchRows(true);
     try {
       const result = await act("studio.batch.retry", {
         itemId: item.id,
@@ -639,8 +794,10 @@ export function DiscoverJobs({
       if (!result?.batch) throw Error("Could not retry resume generation.");
       setLiveBatch(result.batch);
       setDescriptionItem(null);
+      notify(regenerate ? "Regenerating resume…" : "Resume generation restarted");
     } catch (e) {
       setError((e as Error).message);
+      notify((e as Error).message);
     } finally {
       setBatchAction(false);
     }
@@ -651,7 +808,8 @@ export function DiscoverJobs({
     return m?.cvFit?.score ?? m?.score ?? 0;
   }
 
-  const locked = scanning || uploading || busy || saving || batchAction;
+  const locked =
+    scanning || uploading || busy || saving || batchAction || addingSource;
   const hasMatches = !scanning && displayJobs.length > 0;
 
   return (
@@ -810,6 +968,135 @@ export function DiscoverJobs({
             </div>
           </div>
 
+          <section
+            className="discover-sources-panel"
+            aria-label="Employer sources"
+          >
+            <div className="discover-sources-head">
+              <div>
+                <strong>
+                  <Building2 size={15} aria-hidden="true" /> Employer sources
+                </strong>
+                <p>
+                  {selectedSourceIds.size} of {sources.length} selected — search
+                  crawls only what you pick.
+                </p>
+              </div>
+              <div className="discover-sources-actions">
+                <button
+                  type="button"
+                  className="text-button"
+                  disabled={locked || !sources.length || allSourcesSelected}
+                  onClick={selectAllSources}
+                >
+                  Select all
+                </button>
+                <button
+                  type="button"
+                  className="text-button"
+                  disabled={locked || !selectedSourceIds.size}
+                  onClick={unselectAllSources}
+                >
+                  Unselect all
+                </button>
+              </div>
+            </div>
+            {sources.length ? (
+              <ul className="discover-source-list">
+                {visibleSources.map((source) => {
+                  const checked = selectedSourceIds.has(source.id);
+                  return (
+                    <li key={source.id}>
+                      <button
+                        type="button"
+                        className={`discover-source-chip${checked ? " is-selected" : ""}`}
+                        disabled={locked}
+                        aria-pressed={checked}
+                        onClick={() => toggleSource(source.id)}
+                      >
+                        <span
+                          className={`discover-source-check${checked ? " on" : ""}`}
+                          aria-hidden="true"
+                        />
+                        <span className="discover-source-chip-body">
+                          <span className="discover-source-name">
+                            {source.company}
+                          </span>
+                          <small>
+                            {source.provider} · {source.board}
+                          </small>
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : (
+              <p className="muted discover-sources-empty">
+                No boards yet — paste a careers URL below to add one.
+              </p>
+            )}
+            {sources.length > 8 && (
+              <button
+                type="button"
+                className="text-button"
+                disabled={locked}
+                onClick={() => setShowAllSources((v) => !v)}
+              >
+                {showAllSources
+                  ? "Show less"
+                  : `View more (+${sources.length - 8})`}
+              </button>
+            )}
+            <div className="discover-source-add">
+              <label className="discover-source-url-label" htmlFor="discover-source-url">
+                Add source by URL
+              </label>
+              <div className="discover-source-url-row">
+                <input
+                  id="discover-source-url"
+                  className="discover-source-url-input"
+                  value={sourceUrl}
+                  disabled={locked}
+                  placeholder="https://job-boards.greenhouse.io/… or jobs.ashbyhq.com/…"
+                  onChange={(e) => setSourceUrl(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      if (!locked) void addSourceFromUrl();
+                    }
+                  }}
+                />
+                <Button
+                  secondary
+                  disabled={locked || !sourceUrl.trim()}
+                  onClick={() => void addSourceFromUrl()}
+                >
+                  {addingSource ? (
+                    <>
+                      <Loader2
+                        className="studio-batch-spin"
+                        size={14}
+                        aria-hidden="true"
+                      />
+                      Saving…
+                    </>
+                  ) : (
+                    <>
+                      <Plus size={14} aria-hidden="true" />
+                      Save
+                    </>
+                  )}
+                </Button>
+              </div>
+              <p className="discover-source-url-hint">
+                Use a Greenhouse, Lever, or Ashby board URL. Aggregators like
+                Jobright/LinkedIn aren’t crawlable — paste the company apply
+                link from a listing instead.
+              </p>
+            </div>
+          </section>
+
           <section className="discover-chatbot-hero">
             <div className="discover-chat-input">
               <textarea
@@ -922,18 +1209,79 @@ export function DiscoverJobs({
             </div>
           </div>
           {error && <p className="error-text studio-batch-progress">{error}</p>}
-          {batch && (
-            <p className="studio-batch-progress" role="status">
-              {batch.items.filter((item) => item.status === "ready").length} of{" "}
-              {batch.items.length} ready
-              {batch.items.some(
-                (item) =>
-                  item.status === "failed" ||
-                  item.status === "needs-description",
-              )
-                ? ` · ${batch.items.filter((item) => item.status === "failed" || item.status === "needs-description").length} need attention`
-                : ""}
-            </p>
+          {batch && batchTotal > 0 && (
+            <div
+              className={`studio-batch-status${batchActive ? " is-active" : ""}`}
+              role="status"
+              aria-live="polite"
+            >
+              <div className="studio-batch-status-head">
+                <div>
+                  <strong>
+                    {batchActive
+                      ? "Generating resumes…"
+                      : batchReady === batchTotal
+                        ? "All resumes ready"
+                        : "Resume batch"}
+                  </strong>
+                  <p>
+                    {batchReady} of {batchTotal} ready
+                    {batchWorking
+                      ? ` · ${batchWorking} in progress`
+                      : ""}
+                    {batchAttention
+                      ? ` · ${batchAttention} need attention`
+                      : ""}
+                  </p>
+                </div>
+                {batchActive && (
+                  <Loader2
+                    className="studio-batch-spin"
+                    size={18}
+                    aria-hidden="true"
+                  />
+                )}
+              </div>
+              <div
+                className="studio-batch-meter"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={batchPct}
+                role="progressbar"
+              >
+                <span style={{ width: `${batchPct}%` }} />
+              </div>
+              {batchActive && (
+                <ul className="studio-batch-status-list">
+                  {batch.items.map((item) => (
+                    <li key={item.id} data-status={item.status}>
+                      <span className="studio-batch-status-job">
+                        {item.job.company} — {item.job.title}
+                      </span>
+                      <span className="studio-batch-status-state">
+                        {(item.status === "queued" ||
+                          item.status === "running") && (
+                          <Loader2
+                            className="studio-batch-spin"
+                            size={12}
+                            aria-hidden="true"
+                          />
+                        )}
+                        {item.status === "queued"
+                          ? "Queued"
+                          : item.status === "running"
+                            ? "Generating"
+                            : item.status === "ready"
+                              ? "Ready"
+                              : item.status === "needs-description"
+                                ? "Needs JD"
+                                : "Failed"}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           )}
           <div className="discover-table-wrap">
             <table className="discover-table">
@@ -1036,40 +1384,66 @@ export function DiscoverJobs({
                       <td className="studio-batch-cell">
                         {item?.status === "queued" ||
                         item?.status === "running" ? (
-                          <Badge tone="purple">
-                            {item.status === "queued" ? "Queued" : "Generating"}
-                          </Badge>
+                          <div className="studio-batch-row-progress">
+                            <Loader2
+                              className="studio-batch-spin"
+                              size={14}
+                              aria-hidden="true"
+                            />
+                            <div>
+                              <Badge tone="purple">
+                                {item.status === "queued"
+                                  ? "Queued"
+                                  : "Generating"}
+                              </Badge>
+                              {item.message ? (
+                                <small>{item.message}</small>
+                              ) : (
+                                <small>
+                                  {item.status === "queued"
+                                    ? "Waiting in queue…"
+                                    : "Tailoring resume to JD…"}
+                                </small>
+                              )}
+                            </div>
+                          </div>
                         ) : item?.status === "failed" ? (
                           <>
                             <span title={item.message}>Failed</span>
-                            <button
-                              type="button"
-                              className="text-button"
-                              disabled={locked}
+                            <Button
+                              small
+                              secondary
+                              disabled={locked || batchActive}
                               onClick={() => void retryBatchItem(item)}
                             >
-                              Retry
-                            </button>
+                              <RefreshCw size={12} aria-hidden="true" /> Retry
+                            </Button>
                             {draftId && (
                               <a
-                                className="discover-table-link"
+                                className="btn secondary small"
                                 href={`/studio?draft=${encodeURIComponent(draftId)}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
                               >
+                                <ExternalLink size={12} aria-hidden="true" />{" "}
                                 View previous
                               </a>
                             )}
                           </>
                         ) : draftId ? (
-                          <>
+                          <div className="studio-batch-ready-actions">
                             <a
-                              className="discover-table-link"
+                              className="btn small"
                               href={`/studio?draft=${encodeURIComponent(draftId)}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
                             >
-                              View
+                              <ExternalLink size={12} aria-hidden="true" /> View
+                              resume
                             </a>
-                            <button
-                              type="button"
-                              className="text-button"
+                            <Button
+                              small
+                              secondary
                               disabled={locked || batchActive || !sourceId}
                               onClick={() =>
                                 item
@@ -1077,9 +1451,10 @@ export function DiscoverJobs({
                                   : void startBatch([job], true)
                               }
                             >
+                              <RefreshCw size={12} aria-hidden="true" />{" "}
                               Regenerate
-                            </button>
-                          </>
+                            </Button>
+                          </div>
                         ) : item?.status === "needs-description" ? (
                           <button
                             type="button"
@@ -1148,10 +1523,36 @@ export function DiscoverJobs({
               >
                 <Wand2 size={14} aria-hidden="true" /> Generate resumes
               </Button>
+              <Button
+                small
+                secondary
+                disabled={
+                  locked ||
+                  batchActive ||
+                  !sourceId ||
+                  !regenerableSelected.length
+                }
+                onClick={() => void startBatch(regenerableSelected, true)}
+              >
+                <RefreshCw size={14} aria-hidden="true" /> Regenerate
+                {regenerableSelected.length
+                  ? ` (${regenerableSelected.length})`
+                  : ""}
+              </Button>
               {unsavedSelected.length > 0 && (
                 <span className="discover-table-muted">
                   Save {unsavedSelected.length} job
                   {unsavedSelected.length === 1 ? "" : "s"} before generating
+                </span>
+              )}
+              {batchActive && (
+                <span className="discover-table-muted studio-batch-bar-live">
+                  <Loader2
+                    className="studio-batch-spin"
+                    size={12}
+                    aria-hidden="true"
+                  />
+                  {batchWorking} working · {batchReady}/{batchTotal} ready
                 </span>
               )}
             </div>
