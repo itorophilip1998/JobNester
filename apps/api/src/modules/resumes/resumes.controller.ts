@@ -12,7 +12,10 @@ import {
 import { FileInterceptor } from "@nestjs/platform-express";
 import type { Request, Response } from "express";
 import { db } from "../../common/prisma.js";
-import { extractCv } from "../../documents/portfolio-import.js";
+import {
+  extractCv,
+  isPlaceholderResumeText,
+} from "../../documents/portfolio-import.js";
 import { documentResponse } from "../../documents/document-response.js";
 import { structuredDocumentResponse } from "../../documents/structured-document.js";
 import { uploadAsset } from "../assets/assets.js";
@@ -55,9 +58,9 @@ export class ResumesController {
   ) {
     if (!file) throw new BadRequestException("Choose a resume file to upload.");
     const text = await extractCv(file);
-    if (text.trim().length < 40)
+    if (text.trim().length < 40 || isPlaceholderResumeText(text))
       throw new BadRequestException(
-        "Could not read enough text from that resume.",
+        "Could not read a real resume from that file. Upload your original PDF/DOCX/TXT (not a previous JobNester tailored stub).",
       );
     const upload = await uploadAsset(file);
     const makeDefault =

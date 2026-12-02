@@ -1425,6 +1425,11 @@ export class AppService {
         break;
       }
       case "resumeLibrary.create": {
+        if (isPlaceholderResumeText(d.plainText)) {
+          throw new BadRequestException(
+            "That file doesn’t contain a readable resume. Upload your original PDF/DOCX/TXT, not a previous tailored export.",
+          );
+        }
         const structured = structuredFromPlainText(d.plainText);
         const makeDefault =
           !!d.makeDefault || (await db.resumeLibraryItem.count()) === 0;
