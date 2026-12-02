@@ -9,16 +9,42 @@ from fastapi import HTTPException
 from app.services.llm import llm_json
 
 
-SYSTEM = """You enrich an existing resume for a job description.
-Rules:
-- Preserve section order, headings, and overall style of the source resume.
-- ONLY add or lightly edit bullets/phrases inside existing sections.
-- Never invent employers, job titles, dates, degrees, or credentials.
-- Never rebuild the resume from scratch or change layout radically.
-- If boldTerms are provided, weave those exact terms into relevant lines when truthful.
-- Return JSON: {"title": string, "sections":[{"id":string,"heading":string,"lines":[[{"text":string,"bold":boolean}]]}], "changed":[string], "method":"ai-enriched"}
-- Each line is an array of text runs. Set bold=true only for requested emphasis terms (or keep existing bold).
+SYSTEM = """You are an expert resume editor. Tailor the provided resume to the job description.
+
+Hard rules:
+- Keep the same title, section order, headings, employers, job titles, dates, schools, and credentials.
+- Do NOT invent employers, titles, dates, degrees, certifications, or projects.
+- Do NOT replace the resume with a short stub, summary-only doc, or placeholder text.
+- Keep roughly the same length and density; edit in place rather than rewriting from scratch.
+- Prefer concrete, quantified, truthful rewrites of existing bullets that mirror JD language.
+- Move JD-relevant skills earlier inside existing Skills lines when they already appear.
+- If boldTerms are provided, include those exact phrases only where already true or clearly supported by the source; mark those runs bold=true.
+- If a section has no useful change, keep its lines unchanged.
+- Return ONLY JSON with this shape:
+  {"title": string, "sections":[{"id":string,"heading":string,"lines":[[{"text":string,"bold":boolean}]]}], "changed":[string], "method":"ai-enriched"}
+- Each line is an array of text runs. Preserve non-empty lines; never collapse the document to a single SUMMARY note.
 """
+
+
+def plain_text_of(doc: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if doc.get("title"):
+        parts.append(str(doc["title"]))
+    for section in doc.get("sections") or []:
+        if section.get("heading"):
+            parts.append(str(section["heading"]))
+        for line in section.get("lines") or []:
+            if isinstance(line, str):
+                parts.append(line)
+                continue
+            if isinstance(line, list):
+                parts.append(
+                    "".join(
+                        str(run.get("text") or "") if isinstance(run, dict) else str(run)
+                        for run in line
+                    )
+                )
+    return "\n".join(parts).strip()
 
 
 def _normalize_doc(doc: dict[str, Any]) -> dict[str, Any]:
@@ -136,7 +162,17 @@ async def enrich_resume(data: dict[str, Any]) -> dict[str, Any]:
                 model=data.get("model"),
             )
             enriched = _normalize_doc(parsed)
-            if enriched["sections"]:
+            source_lines = sum(len(s.get("lines") or []) for s in source["sections"])
+            enriched_lines = sum(
+                len(s.get("lines") or []) for s in enriched["sections"]
+            )
+            # Reject collapsed / gibberish model output and fall back.
+            if (
+                enriched["sections"]
+                and enriched_lines >= max(3, int(source_lines * 0.5))
+                and "imported master resume file"
+                not in plain_text_of(enriched).lower()
+            ):
                 enriched = _apply_bold_terms(enriched, bold_terms)
                 return {
                     **enriched,

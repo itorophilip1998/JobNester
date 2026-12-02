@@ -43,8 +43,18 @@ import { queue } from "../../common/queue.js";
 import { aiRequest, ownerAiConfigured } from "../../ai/ai-client.js";
 import { crawlBoards } from "./discovery-crawl.js";
 import { scrapeJobDescription } from "../../documents/jd-scrape.js";
+import {
+  extractCvFromBuffer,
+  isPlaceholderResumeText,
+} from "../../documents/portfolio-import.js";
+import { localAsset } from "../assets/assets.js";
 import { randomBytes } from "node:crypto";
 import { apiOrigin } from "../../config/index.js";
+
+function assetIdFromUrl(url: string) {
+  const m = String(url || "").match(/\/api\/public\/assets\/([a-f0-9-]{36})/i);
+  return m?.[1] || "";
+}
 const geminiModel = z
   .string()
   .refine((m) => isAllowedGeminiModel(m), {
@@ -599,16 +609,51 @@ export class AppService {
     }
     return owner;
   }
-  async ensureResumeLibrary(settings: Settings) {
+  async extractPlainFromSourceUrl(sourceUrl: string, nameHint = "resume.pdf") {
+    const assetId = assetIdFromUrl(sourceUrl);
+    if (!assetId) return "";
+    try {
+      const local = await localAsset(assetId);
+      if (!local?.buffer?.length) return "";
+      const original =
+        local.asset.originalName ||
+        nameHint ||
+        (local.asset.mime === "application/pdf"
+          ? "resume.pdf"
+          : local.asset.mime?.includes("word")
+            ? "resume.docx"
+            : "resume.txt");
+      return (await extractCvFromBuffer(original, local.buffer)).trim();
+    } catch {
+      return "";
+    }
+  }
+
+  async ensureResumeLibrary(settings: Settings, portfolio?: Portfolio) {
     const count = await db.resumeLibraryItem.count();
-    if (count > 0) return;
+    if (count > 0) {
+      await this.repairPlaceholderLibraryItems(portfolio);
+      return;
+    }
     const master = settings.masterResume;
     if (!master?.url && !master?.name) return;
-    const plain =
-      `Resume on file: ${master.name || "Master Resume"}`.padEnd(40, ".");
-    const structured = structuredFromPlainText(
-      `${master.name || "Master Resume"}\n\nSUMMARY\nImported master resume file. Re-upload a TXT/PDF in Resume Studio for full text enrichment.\n`,
-    );
+
+    let plain = "";
+    if (master.url) {
+      plain = await this.extractPlainFromSourceUrl(
+        master.url,
+        master.name || "resume.pdf",
+      );
+    }
+    if (!plain && portfolio) {
+      const fromPortfolio = masterCvText(portfolioDefaults(portfolio)).trim();
+      if (fromPortfolio.length >= 80) plain = fromPortfolio;
+    }
+    if (!plain || isPlaceholderResumeText(plain)) {
+      // Do not seed a fake enrichable resume — Studio must upload real text.
+      return;
+    }
+    const structured = structuredFromPlainText(plain);
     await db.resumeLibraryItem.create({
       data: {
         name: master.name || "Master Resume",
@@ -620,10 +665,68 @@ export class AppService {
     });
   }
 
+  async repairPlaceholderLibraryItems(portfolio?: Portfolio) {
+    const items = await db.resumeLibraryItem.findMany({ take: 50 });
+    for (const item of items) {
+      if (!isPlaceholderResumeText(item.plainText)) continue;
+      let plain = "";
+      if (item.sourceUrl) {
+        plain = await this.extractPlainFromSourceUrl(
+          item.sourceUrl,
+          item.name || "resume.pdf",
+        );
+      }
+      if (!plain && portfolio) {
+        const fromPortfolio = masterCvText(portfolioDefaults(portfolio)).trim();
+        if (fromPortfolio.length >= 80) plain = fromPortfolio;
+      }
+      if (!plain || isPlaceholderResumeText(plain)) continue;
+      await db.resumeLibraryItem.update({
+        where: { id: item.id },
+        data: {
+          plainText: plain,
+          structuredJson: json(structuredFromPlainText(plain)),
+        },
+      });
+    }
+  }
+
+  async hydrateLibraryResume(libraryId: string, portfolio?: Portfolio) {
+    const library = await db.resumeLibraryItem.findUnique({
+      where: { id: libraryId },
+    });
+    if (!library) return null;
+    if (!isPlaceholderResumeText(library.plainText)) return library;
+
+    let plain = "";
+    if (library.sourceUrl) {
+      plain = await this.extractPlainFromSourceUrl(
+        library.sourceUrl,
+        library.name || "resume.pdf",
+      );
+    }
+    if (!plain && portfolio) {
+      const fromPortfolio = masterCvText(portfolioDefaults(portfolio)).trim();
+      if (fromPortfolio.length >= 80) plain = fromPortfolio;
+    }
+    if (!plain || isPlaceholderResumeText(plain)) return library;
+
+    return db.resumeLibraryItem.update({
+      where: { id: library.id },
+      data: {
+        plainText: plain,
+        structuredJson: json(structuredFromPlainText(plain)),
+      },
+    });
+  }
+
   async state(): Promise<AppState> {
     const owner = await this.owner();
     const settings = owner.settings as unknown as Settings;
-    await this.ensureResumeLibrary(settings);
+    await this.ensureResumeLibrary(
+      settings,
+      owner.portfolioDraft as unknown as Portfolio,
+    );
     const [
       jobs,
       apps,
@@ -1420,10 +1523,17 @@ export class AppService {
         return scrapeJobDescription(d.url);
       }
       case "studio.enrich": {
-        const library = await db.resumeLibraryItem.findUnique({
-          where: { id: d.libraryResumeId },
-        });
-        if (!library) throw new NotFoundException("Select a library resume first.");
+        let library = await this.hydrateLibraryResume(
+          d.libraryResumeId,
+          o.portfolioDraft as unknown as Portfolio,
+        );
+        if (!library)
+          throw new NotFoundException("Select a library resume first.");
+        if (isPlaceholderResumeText(library.plainText)) {
+          throw new BadRequestException(
+            "This resume has no readable text yet. Re-upload the PDF/DOCX/TXT in Resume Studio, then generate again.",
+          );
+        }
         let jdText = (d.jdText || "").trim();
         let jdUrl = d.jdUrl || "";
         if (!jdText && jdUrl) {

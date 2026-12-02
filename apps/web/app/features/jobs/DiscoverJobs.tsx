@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ExternalLink,
   FileText,
@@ -7,6 +7,7 @@ import {
   Upload,
   Search,
   Check,
+  Link2,
   Mail,
 } from "lucide-react";
 import {
@@ -47,6 +48,47 @@ function resolveTitlePreset(title: string) {
     : DISCOVER_TITLE_PRESETS[0];
 }
 
+function initialSearchNotes(saved: string) {
+  const lines = saved
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const examples = [
+    "senior ic, hybrid, strong typescript",
+    "remote full stack react + node",
+  ];
+  return lines.every((line) =>
+    examples.includes(line.replace(/\\$/, "").trimEnd().toLowerCase()),
+  )
+    ? ""
+    : saved;
+}
+
+function searchNoteLinks(notes: string) {
+  const candidates = notes.matchAll(
+    /(?:^|[\s(<\["'])((?:https?:\/\/|www\.)[^\s<>"']+)/gi,
+  );
+  const links = new Map<string, URL>();
+  for (const [, candidate] of candidates) {
+    let address = candidate.replace(/[.,;!?\]}]+$/, "");
+    let extraClosers = address.split(")").length - address.split("(").length;
+    while (address.endsWith(")") && extraClosers > 0) {
+      address = address.slice(0, -1).replace(/[.,;!?\]}]+$/, "");
+      extraClosers -= 1;
+    }
+    try {
+      const url = new URL(
+        /^www\./i.test(address) ? `https://${address}` : address,
+      );
+      if (url.username || url.password) continue;
+      links.set(url.href, url);
+    } catch {
+      // Incomplete URLs stay as plain text while the user is typing.
+    }
+  }
+  return [...links.values()];
+}
+
 export function DiscoverJobs({
   s,
   modeId,
@@ -73,7 +115,10 @@ export function DiscoverJobs({
   const [postedWithin, setPostedWithin] = useState<PostedWithin>(
     settings.discoveryPostedWithin || "7d",
   );
-  const [prompt, setPrompt] = useState(settings.discoveryPrompt || "");
+  const [prompt, setPrompt] = useState(() =>
+    initialSearchNotes(settings.discoveryPrompt || ""),
+  );
+  const resumeInput = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -100,6 +145,8 @@ export function DiscoverJobs({
   const hasResume =
     !!masterResume?.url ||
     masterCvText(portfolioDefaults(s.portfolio)).trim().length >= 40;
+  const resumeName = masterResume?.name || "Master Resume";
+  const links = searchNoteLinks(prompt);
 
   useEffect(() => {
     if (!scanning) return;
@@ -160,6 +207,19 @@ export function DiscoverJobs({
           },
         });
         await act("portfolio.save", portfolio);
+        const text =
+          String(extractedText || result.extractedText || "").trim() ||
+          [portfolio.name, portfolio.headline, portfolio.bio]
+            .filter(Boolean)
+            .join("\n");
+        if (text.length >= 40) {
+          await act("resumeLibrary.create", {
+            name: portfolio.resume?.name || file.name,
+            sourceUrl: portfolio.resume?.url || "",
+            plainText: text,
+            makeDefault: true,
+          });
+        }
         await act("discovery.save", {
           title,
           workplace,
@@ -405,91 +465,126 @@ export function DiscoverJobs({
             </label>
           </div>
 
-          <div
-            className="workplace-toggle discover-workplace-row"
-            role="group"
-            aria-label="Job type"
-          >
-            {(["remote", "hybrid", "onsite"] as const).map((w) => (
-              <button
-                key={w}
-                type="button"
-                className={workplace === w ? "active" : ""}
+          <div className="discover-search-options">
+            <div
+              className="workplace-toggle discover-workplace-row"
+              role="group"
+              aria-label="Job type"
+            >
+              {(["remote", "hybrid", "onsite"] as const).map((w) => (
+                <button
+                  key={w}
+                  type="button"
+                  className={workplace === w ? "active" : ""}
+                  disabled={locked}
+                  onClick={() => setWorkplace(w)}
+                >
+                  {w === "remote"
+                    ? "Remote"
+                    : w === "hybrid"
+                      ? "Hybrid"
+                      : "Onsite"}
+                </button>
+              ))}
+            </div>
+            <div className="discover-resume-card" aria-busy={uploading}>
+              <span className="discover-resume-icon" aria-hidden="true">
+                <FileText size={17} />
+              </span>
+              <div className="discover-resume-details">
+                <strong>Matching resume</strong>
+                <span title={hasResume ? resumeName : undefined}>
+                  {hasResume ? resumeName : DEMO ? "TXT" : "PDF, DOCX, or TXT"}
+                </span>
+              </div>
+              <Button
+                small
+                secondary
                 disabled={locked}
-                onClick={() => setWorkplace(w)}
+                onClick={() => resumeInput.current?.click()}
               >
-                {w === "remote" ? "Remote" : w === "hybrid" ? "Hybrid" : "Onsite"}
-              </button>
-            ))}
-            <div className="discover-resume-inline">
-              {hasResume ? (
-                <>
-                  <FileText size={11} />
-                  <span title={masterResume?.name || "Master Resume"}>
-                    {masterResume?.name || "Master Resume"}
-                  </span>
-                  <label className="text-button">
-                    Replace
-                    <input
-                      type="file"
-                      accept=".pdf,.docx,.txt"
-                      hidden
-                      disabled={locked}
-                      onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        if (file) void uploadResume(file);
-                      }}
-                    />
-                  </label>
-                </>
-              ) : (
-                <label className="text-button">
-                  <Upload size={11} />
-                  Upload
-                  <input
-                    type="file"
-                    accept=".pdf,.docx,.txt"
-                    hidden
-                    disabled={uploading}
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (file) void uploadResume(file);
-                    }}
-                  />
-                </label>
-              )}
+                <Upload size={14} aria-hidden="true" />
+                {uploading
+                  ? "Uploading…"
+                  : hasResume
+                    ? "Replace resume"
+                    : "Upload resume"}
+              </Button>
+              <input
+                ref={resumeInput}
+                type="file"
+                accept={DEMO ? ".txt" : ".pdf,.docx,.txt"}
+                hidden
+                disabled={locked}
+                onChange={(e) => {
+                  const file = e.currentTarget.files?.[0];
+                  e.currentTarget.value = "";
+                  if (file) void uploadResume(file);
+                }}
+              />
             </div>
           </div>
 
           <section className="discover-chatbot-hero">
             <div className="discover-chat-input">
               <textarea
-                rows={8}
+                rows={5}
+                aria-label="Search notes"
                 value={prompt}
                 disabled={locked}
+                maxLength={4000}
+                placeholder="Add search notes or paste a link"
                 onChange={(e) => setPrompt(e.target.value)}
-                placeholder="Message Discover — seniority, stack, constraints, must-haves…"
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
+                  if (
+                    e.key === "Enter" &&
+                    !e.shiftKey &&
+                    !e.nativeEvent.isComposing
+                  ) {
                     e.preventDefault();
-                    void scan();
+                    if (!locked) void scan();
                   }
                 }}
               />
-              <div className="discover-chat-search">
-                <Button disabled={locked} onClick={() => void scan()}>
-                  {scanning ? (
-                    <>
-                      <ScanLine size={15} className="spin" />
-                      Crawling…
-                    </>
-                  ) : (
-                    <>
-                      <Search size={15} />
-                      Search
-                    </>
-                  )}
-                </Button>
+              <div className="discover-chat-footer">
+                {links.length > 0 && (
+                  <ul
+                    className="discover-prompt-links"
+                    aria-label="Links in search notes"
+                  >
+                    {links.map((link) => (
+                      <li key={link.href}>
+                        <a
+                          href={link.href}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title={link.href}
+                        >
+                          <Link2 size={14} aria-hidden="true" />
+                          <span>
+                            {link.host}
+                            {link.pathname === "/" ? "" : link.pathname}
+                          </span>
+                        </a>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <div className="discover-chat-search">
+                  <Button disabled={locked} onClick={() => void scan()}>
+                    {scanning ? (
+                      <>
+                        <ScanLine size={15} className="spin" />
+                        Crawling…
+                      </>
+                    ) : (
+                      <>
+                        <Search size={15} />
+                        Search
+                      </>
+                    )}
+                  </Button>
+                </div>
               </div>
             </div>
           </section>
