@@ -418,6 +418,12 @@ export function applyBoldTerms(
     if (!text) return runs;
     type Mark = { start: number; end: number };
     const marks: Mark[] = [];
+    let offset = 0;
+    for (const run of runs) {
+      if (run.bold && run.text.length)
+        marks.push({ start: offset, end: offset + run.text.length });
+      offset += run.text.length;
+    }
     for (const re of patterns) {
       re.lastIndex = 0;
       let m: RegExpExecArray | null;

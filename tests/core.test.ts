@@ -29,6 +29,7 @@ import {
   locationEligibility,
   descriptionSimilarity,
 } from "../apps/worker/src/collectors.js";
+import { resumeLayout, runText } from "../apps/api/src/documents/resume-layout.js";
 const profile: Profile = {
   ...emptyState().profile,
   name: "Test Engineer",
@@ -466,7 +467,31 @@ test("structured resume helpers preserve sections and bold terms", () => {
   const bolded = applyBoldTerms(doc, ["Mathematics"]);
   const md = markdownFromStructured(bolded);
   assert.match(md, /\*\*Mathematics\*\*/);
+  assert.match(
+    markdownFromStructured(applyBoldTerms(bolded, ["analytical engines"])),
+    /\*\*Mathematics\*\*/,
+  );
   assert.match(plainTextFromStructured(bolded), /Mathematics/);
+});
+test("PDF resume layout removes imported page labels and preserves list numbering and emphasis", () => {
+  const doc = structuredFromPlainText(
+    "Ada Lovelace | Engineer 1\nAda Lovelace\nEngineering Lead\nPROFESSIONAL EXPERIENCE\n" +
+      "Engineer | Jan 2024 - Present\nExample Company | Remote\n1. Built a Node.js API\n" +
+      "-- 1 of 2 --\nAda Lovelace | Engineer 2\nPROFESSIONAL EXPERIENCE (CONTINUED)\n" +
+      "Engineer | Continued\nExample Company\n2) Reduced latency\nwith caching.",
+  );
+  const blocks = resumeLayout(applyBoldTerms(doc, ["Node.js"]));
+  assert.deepEqual(blocks.map((block) => [block.kind, runText(block.runs)]), [
+    ["title", "Ada Lovelace"],
+    ["subtitle", "Engineering Lead"],
+    ["heading", "PROFESSIONAL EXPERIENCE"],
+    ["role", "Engineer | Jan 2024 - Present"],
+    ["employer", "Example Company | Remote"],
+    ["list", "Built a Node.js API"],
+    ["list", "Reduced latency with caching."],
+  ]);
+  assert.deepEqual(blocks.slice(-2).map((block) => block.marker), ["1.", "2)"]);
+  assert.ok(blocks[5].runs.some((run) => run.bold && run.text === "Node.js"));
 });
 test("emptyState includes resume library fields", () => {
   const s = emptyState();
