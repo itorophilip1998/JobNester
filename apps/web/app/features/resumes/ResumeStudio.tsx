@@ -120,6 +120,12 @@ export function ResumeStudio({
   const previewText = activeDraft
     ? markdownFromStructured(activeDraft.structured)
     : "";
+  const thinResume =
+    !!selected &&
+    (selected.plainText.trim().length < 80 ||
+      /Imported master resume|Re-upload a TXT\/PDF|Resume on file:/i.test(
+        selected.plainText,
+      ));
 
   async function uploadResume(file: File, makeDefault = false) {
     setUploading(true);
@@ -360,9 +366,9 @@ export function ResumeStudio({
                 disabled={locked || library.length === 0}
                 onChange={(e) => setResumeId(e.target.value)}
               >
-                {library.length === 0 && (
-                  <option value="">Upload a resume to start</option>
-                )}
+              {library.length === 0 && (
+                <option value="">Upload a PDF/DOCX/TXT resume</option>
+              )}
                 {library.map((r) => (
                   <option key={r.id} value={r.id}>
                     {r.name}
@@ -452,6 +458,12 @@ export function ResumeStudio({
             </div>
           </section>
 
+          {thinResume && (
+            <p className="error-text discover-error">
+              This library resume has no readable text. Upload the PDF/DOCX/TXT
+              again here before generating.
+            </p>
+          )}
           {error && <p className="error-text discover-error">{error}</p>}
         </div>
       )}

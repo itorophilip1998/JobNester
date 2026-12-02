@@ -33,7 +33,15 @@ class ResumeEnrichTests(unittest.IsolatedAsyncioTestCase):
                             "id": "skills",
                             "heading": "SKILLS",
                             "lines": [[{"text": "Node and TypeScript"}]],
-                        }
+                        },
+                        {
+                            "id": "exp",
+                            "heading": "EXPERIENCE",
+                            "lines": [
+                                [{"text": "Built APIs in TypeScript"}],
+                                [{"text": "Owned product delivery"}],
+                            ],
+                        },
                     ],
                 },
                 "jdText": "Looking for TypeScript engineers with product ownership." * 2,
@@ -43,3 +51,4 @@ class ResumeEnrichTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result["method"], "structure-preserved")
         self.assertEqual(result["sections"][0]["heading"], "SKILLS")
+        self.assertGreaterEqual(len(result["sections"][1]["lines"]), 2)
