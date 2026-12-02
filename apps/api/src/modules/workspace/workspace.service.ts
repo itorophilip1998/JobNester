@@ -36,6 +36,8 @@ import {
   structuredFromPlainText,
   plainTextFromStructured,
   applyBoldTerms,
+  extractAtsKeywords,
+  scoreAtsFit,
 } from "@jobnester/core";
 import { seal, unseal } from "../../common/security.js";
 import { db, json } from "../../common/prisma.js";
@@ -1549,13 +1551,22 @@ export class AppService {
         let enriched: StructuredResume = sourceStructured;
         let method = "structure-preserved";
         let changed: string[] = [];
+        const atsKeywords = extractAtsKeywords(jdText);
+        let emphasis = Array.from(
+          new Map(
+            [...(d.boldTerms || []), ...atsKeywords]
+              .map((t) => t.trim())
+              .filter(Boolean)
+              .map((t) => [t.toLowerCase(), t] as const),
+          ).values(),
+        ).slice(0, 40);
         try {
           const result = await aiRequest(
             "/v1/resumes/enrich",
             {
               resume: sourceStructured,
               jdText,
-              boldTerms: d.boldTerms || [],
+              boldTerms: emphasis,
               notes: d.notes || "",
               useAi: true,
             },
@@ -1564,32 +1575,76 @@ export class AppService {
               sections: z.array(z.any()),
               changed: z.array(z.string()).optional(),
               method: z.string().optional(),
+              boldTerms: z.array(z.string()).optional(),
+              atsKeywords: z.array(z.string()).optional(),
             }),
           );
           const parsed = structuredResumeSchema.safeParse(result);
+          if (Array.isArray(result.boldTerms) && result.boldTerms.length) {
+            emphasis = Array.from(
+              new Map(
+                [...emphasis, ...result.boldTerms]
+                  .map((t) => String(t).trim())
+                  .filter(Boolean)
+                  .map((t) => [t.toLowerCase(), t] as const),
+              ).values(),
+            ).slice(0, 40);
+          }
           if (parsed.success) {
             enriched = applyBoldTerms(
               parsed.data as StructuredResume,
-              d.boldTerms || [],
+              emphasis,
             );
             method = result.method || "ai-enriched";
             changed = result.changed || [];
+          } else {
+            enriched = applyBoldTerms(sourceStructured, emphasis);
           }
         } catch {
-          enriched = applyBoldTerms(sourceStructured, d.boldTerms || []);
+          enriched = applyBoldTerms(sourceStructured, emphasis);
           method = "structure-preserved";
-          changed = d.boldTerms?.length
-            ? [`Emphasized: ${(d.boldTerms || []).join(", ")}`]
+          changed = emphasis.length
+            ? [`Emphasized ATS keywords: ${emphasis.slice(0, 8).join(", ")}`]
             : [];
         }
         const plainText = plainTextFromStructured(enriched);
+        const atsFit = scoreAtsFit(plainText, jdText, emphasis);
+        // Optional AI refinement of the score when configured.
+        try {
+          const aiFit = await aiRequest(
+            "/v1/jobs/fit",
+            {
+              cvText: plainText,
+              job: {
+                title: "",
+                description: jdText,
+                technologies: atsFit.keywords.slice(0, 30),
+              },
+              useAi: true,
+            },
+            z.object({
+              score: z.number(),
+              reasons: z.array(z.string()).optional(),
+              gaps: z.array(z.string()).optional(),
+              strengths: z.array(z.string()).optional(),
+              method: z.string().optional(),
+            }),
+          );
+          if (typeof aiFit.score === "number") {
+            atsFit.score = Math.round(
+              Math.max(0, Math.min(100, Number(aiFit.score))),
+            );
+          }
+        } catch {
+          /* keyword score stands */
+        }
         const draft = await db.studioDraft.create({
           data: {
             libraryResumeId: library.id,
             name: `${library.name} · tailored`,
             jdUrl,
             jdText,
-            boldTerms: json(d.boldTerms || []),
+            boldTerms: json(emphasis),
             plainText,
             structuredJson: json(enriched),
           },
@@ -1598,6 +1653,7 @@ export class AppService {
           draft: mapStudioDraft(draft),
           method,
           changed,
+          atsFit,
         };
       }
       case "studio.publish": {

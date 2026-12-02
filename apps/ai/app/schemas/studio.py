@@ -30,3 +30,5 @@ class EnrichRequest(AiCreds):
 class EnrichResponse(StructuredResume):
     changed: list[str] = Field(default_factory=list)
     method: str = "structure-preserved"
+    boldTerms: list[str] = Field(default_factory=list)
+    atsKeywords: list[str] = Field(default_factory=list)
