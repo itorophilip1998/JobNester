@@ -2,8 +2,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
-  Copy,
-  ExternalLink,
+  Download,
   Eye,
   FileText,
   Mic,
@@ -17,7 +16,7 @@ import {
   type ResumeLibraryItem,
   type StudioDraft,
 } from "@jobnester/core";
-import { Button } from "../../ui/primitives";
+import { Button, Modal } from "../../ui/primitives";
 import { apiFetch } from "../../api-client";
 
 const API = process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "";
@@ -87,7 +86,8 @@ export function ResumeStudio({
   const [listening, setListening] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [publishing, setPublishing] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
   const [showResults, setShowResults] = useState(false);
   const [error, setError] = useState("");
   const [loadStep, setLoadStep] = useState(0);
@@ -124,7 +124,7 @@ export function ResumeStudio({
     [library, resumeId],
   );
 
-  const locked = busy || scanning || uploading || publishing;
+  const locked = busy || scanning || uploading;
   const hasResult = showResults && !scanning && !!activeDraft;
   const previewText = activeDraft
     ? markdownFromStructured(activeDraft.structured)
@@ -243,7 +243,7 @@ export function ResumeStudio({
       setLoadLabel(LOADING_STEPS[3]);
 
       if (!result?.draft) throw Error("Generation didn’t return a draft.");
-      let draft = result.draft as StudioDraft;
+      const draft = result.draft as StudioDraft;
       if (result.atsFit && typeof result.atsFit.score === "number") {
         setAtsFit({
           score: Math.round(result.atsFit.score),
@@ -256,12 +256,6 @@ export function ResumeStudio({
       }
       setLoadStep(LOADING_STEPS.length - 1);
       setLoadLabel(LOADING_STEPS[LOADING_STEPS.length - 1]);
-      try {
-        const published = await act("studio.publish", { draftId: draft.id });
-        if (published?.draft) draft = published.draft;
-      } catch {
-        /* preview still works locally even if publish fails */
-      }
       setActiveDraft(draft);
       setShowResults(true);
     } catch (e) {
@@ -272,35 +266,39 @@ export function ResumeStudio({
     }
   }
 
-  async function publish() {
-    if (!activeDraft) return;
-    setPublishing(true);
+  async function downloadResume(draft: StudioDraft) {
+    setDownloading(true);
     try {
-      const result = await act("studio.publish", { draftId: activeDraft.id });
-      if (result?.draft) setActiveDraft(result.draft);
-    } finally {
-      setPublishing(false);
-    }
-  }
+      let blob: Blob;
+      if (DEMO) {
+        blob = new Blob([draft.plainText], { type: "text/plain;charset=utf-8" });
+      } else {
+        const response = await apiFetch(
+          `${API}/api/studio/drafts/${encodeURIComponent(draft.id)}/download?format=pdf`,
+        );
+        if (!response.ok) throw Error("Could not download this resume.");
+        blob = await response.blob();
+      }
 
-  async function copyLink() {
-    const url = activeDraft?.shareUrl;
-    if (!url) {
-      notify("Publish first to get a link.");
-      return;
-    }
-    try {
-      await navigator.clipboard.writeText(url);
-      notify("Link copied");
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${draft.name || "enriched-resume"}.${DEMO ? "txt" : "pdf"}`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch {
-      notify(url);
+      notify("Could not download this resume.");
+    } finally {
+      setDownloading(false);
     }
   }
 
   function resetToCompose() {
     setShowResults(false);
+    setPreviewOpen(false);
     setActiveDraft(null);
     setAtsFit(null);
+    setInput("");
     setError("");
   }
 
@@ -531,55 +529,23 @@ export function ResumeStudio({
       {hasResult && activeDraft && (
         <section className="panel discover-results studio-results">
           <div className="panel-header">
-            <div>
-              <h2>Enriched resume</h2>
-              <p>
-                Structure preserved · ready to preview, publish, or download.
-              </p>
-            </div>
+            <h2>Enriched resume</h2>
             <div className="discover-results-actions">
-              <Button small secondary disabled={locked} onClick={resetToCompose}>
+              <Button small secondary onClick={() => setPreviewOpen(true)}>
+                <Eye size={14} aria-hidden="true" />
+                Preview
+              </Button>
+              <Button
+                small
+                disabled={downloading}
+                onClick={() => void downloadResume(activeDraft)}
+              >
+                <Download size={14} aria-hidden="true" />
+                {downloading ? "Downloading…" : "Download"}
+              </Button>
+              <Button small secondary onClick={resetToCompose}>
                 New resume
               </Button>
-              <Button
-                small
-                secondary
-                disabled={locked}
-                onClick={() => void publish()}
-              >
-                {publishing ? "Publishing…" : "Publish link"}
-              </Button>
-              <Button
-                small
-                secondary
-                disabled={locked || !activeDraft.shareUrl}
-                onClick={() => void copyLink()}
-              >
-                <Copy size={13} />
-                Copy link
-              </Button>
-              {activeDraft.shareUrl && (
-                <a
-                  className="btn secondary small"
-                  href={activeDraft.shareUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  <Eye size={13} />
-                  Preview link
-                  <ExternalLink size={12} />
-                </a>
-              )}
-              {!DEMO && (
-                <a
-                  className="btn small"
-                  href={`${API}/api/studio/drafts/${activeDraft.id}/download?format=pdf`}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  Download PDF
-                </a>
-              )}
             </div>
           </div>
 
@@ -622,16 +588,20 @@ export function ResumeStudio({
             </div>
           )}
 
-          <div className="studio-results-preview">
-            <div className="studio-preview-paper studio-results-paper">
+          {previewOpen && (
+            <Modal
+              title="Resume preview"
+              wide
+              onClose={() => setPreviewOpen(false)}
+            >
               <div
                 className="studio-preview-doc"
                 dangerouslySetInnerHTML={{
                   __html: previewHtml(previewText),
                 }}
               />
-            </div>
-          </div>
+            </Modal>
+          )}
         </section>
       )}
     </div>
