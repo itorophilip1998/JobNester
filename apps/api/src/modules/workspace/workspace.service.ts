@@ -8,6 +8,7 @@ import { z } from "zod";
 import {
   emptyState,
   DISCOVER_STUDIO_BATCH_LIMIT,
+  clampDailyTarget,
   canConfirmProfile,
   matchAll,
   canonicalUrl,
@@ -41,6 +42,7 @@ import {
   extractAtsKeywords,
   scoreAtsFit,
   weaveAtsKeywords,
+  tailorStudioResumeForJob,
 } from "@jobnester/core";
 import { seal, unseal } from "../../common/security.js";
 import { db, json } from "../../common/prisma.js";
@@ -130,8 +132,28 @@ async function sourcesForDiscoveryCrawl(opts: {
   prompt?: string;
   expandWithAi?: boolean;
   extraLimit?: number;
+  /** When defined, crawl only these saved sources (no curated expansion). */
+  sourceIds?: string[];
 }): Promise<{ sources: Source[]; expanded: BoardSpec[] }> {
   const rows = await db.source.findMany();
+  if (opts.sourceIds !== undefined) {
+    const wanted = new Set(opts.sourceIds);
+    const selected = rows
+      .filter((s) => wanted.has(s.id))
+      .map(
+        (s) =>
+          ({
+            id: s.id,
+            provider: s.provider as Source["provider"],
+            board: s.board,
+            company: s.company,
+            enabled: s.enabled,
+            lastRun: s.lastRun?.toISOString() || null,
+            lastError: s.lastError,
+          }) satisfies Source,
+      );
+    return { sources: selected, expanded: [] };
+  }
   const enabled = rows.filter((s) => s.enabled);
   const mappedEnabled = enabled.map(
     (s) =>
@@ -497,6 +519,7 @@ const schemas: Record<string, z.ZodType> = {
     prompt: z.string().max(4000).default(""),
     postedWithin: postedWithin.default("7d"),
     modeId: id.optional(),
+    sourceIds: z.array(id).max(120).optional(),
   }),
   "discovery.keep": z.object({
     jobs: z.array(discoveryPosting).min(1).max(DISCOVER_STUDIO_BATCH_LIMIT),
@@ -564,7 +587,7 @@ const schemas: Record<string, z.ZodType> = {
     email: z.union([z.literal(""), z.email()]),
   }),
   "settings.save": z.object({
-    dailyTarget: z.number().int().min(10).max(500),
+    dailyTarget: z.number().int().min(1).max(DISCOVER_STUDIO_BATCH_LIMIT),
     scanTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
     scanEnabled: z.boolean(),
     aiBudget: z.number().min(0).max(1000),
@@ -1480,6 +1503,7 @@ export class AppService {
         const settings = {
           ...prev,
           ...d,
+          dailyTarget: clampDailyTarget(d.dailyTarget ?? prev.dailyTarget),
           aiProvider: isAiProvider(provider) ? provider : "gemini",
           aiModel: model,
           geminiModel:
@@ -1550,18 +1574,39 @@ export class AppService {
             (o.settings as unknown as Settings).discoveryTitle || "",
         });
         if (!resolved.sources.length) {
-          throw new BadRequestException(
-            resolved.note ||
+          return {
+            ok: false,
+            added: [],
+            count: 0,
+            sources: [],
+            note:
+              resolved.note ||
               "Could not turn that into a crawlable employer source. Try a Greenhouse, Lever, or Ashby board URL.",
-          );
+            method: resolved.method || "error",
+          };
         }
         const added = await upsertBoardSpecs(resolved.sources, true);
+        const keys = new Set(
+          resolved.sources.map(
+            (s) => `${s.provider}:${s.board}`.toLowerCase(),
+          ),
+        );
+        const saved = (await db.source.findMany()).filter((s) =>
+          keys.has(`${s.provider}:${s.board}`.toLowerCase()),
+        );
         return {
           ok: true,
           added,
-          count: added.length,
+          count: added.length || saved.length,
           note: resolved.note,
           method: resolved.method,
+          sources: saved.map((s) => ({
+            id: s.id,
+            company: s.company,
+            provider: s.provider,
+            board: s.board,
+            enabled: s.enabled,
+          })),
         };
       }
       case "source.suggest": {
@@ -1806,7 +1851,7 @@ export class AppService {
             "This resume has no readable text yet. Re-upload the PDF/DOCX/TXT in Resume Studio, then generate again.",
           );
         }
-        let jdText = (d.jdText || "").trim();
+        let jdText: string = (d.jdText || "").trim();
         let jdUrl = d.jdUrl || "";
         if (!jdText && jdUrl) {
           const scraped = await scrapeJobDescription(jdUrl);
@@ -1910,6 +1955,46 @@ export class AppService {
             method === "structure-preserved"
               ? "keyword-weaved"
               : `${method}+keyword-weaved`;
+        }
+        // Align header + recent experience titles to the JD role (same as batch).
+        const jdTitle =
+          emphasis.find((t) =>
+            /\b(engineer|developer|architect|manager|designer|scientist|analyst)\b/i.test(
+              t,
+            ),
+          ) ||
+          jdText
+            .split(/\n/)
+            .map((l) => l.trim())
+            .find(
+              (l) =>
+                l.length > 3 &&
+                l.length < 120 &&
+                /\b(engineer|developer|architect|manager|designer|scientist|analyst)\b/i.test(
+                  l,
+                ) &&
+                !/responsibilities|requirements|qualifications/i.test(l),
+            ) ||
+          "";
+        if (jdTitle) {
+          const tailored = tailorStudioResumeForJob(
+            enriched,
+            { title: jdTitle, description: jdText },
+            enriched,
+          );
+          enriched = tailored.structured;
+          plainText = tailored.plainText;
+          atsFit = tailored.atsFit;
+          emphasis = Array.from(
+            new Map(
+              [...emphasis, ...tailored.boldTerms]
+                .map((t) => String(t).trim())
+                .filter(Boolean)
+                .map((t) => [t.toLowerCase(), t] as const),
+            ).values(),
+          ).slice(0, 40);
+          changed = [...changed, `Aligned title to ${jdTitle}`];
+          method = `${method}+title-aligned`;
         }
         const draft = await db.studioDraft.create({
           data: {
@@ -2102,16 +2187,22 @@ export class AppService {
             }),
           },
         });
-        const seededSources = await ensureStarterSources();
+        const seededSources =
+          d.sourceIds !== undefined ? 0 : await ensureStarterSources();
         const { sources, expanded } = await sourcesForDiscoveryCrawl({
           title,
           prompt: d.prompt || "",
           expandWithAi: false,
           extraLimit: 16,
+          sourceIds: d.sourceIds,
         });
         if (!sources.length) {
           throw new BadRequestException(
-            "No employer sources available. Add boards in Settings or generate AI sources.",
+            d.sourceIds !== undefined
+              ? d.sourceIds.length === 0
+                ? "Select at least one employer source before searching."
+                : "None of the selected sources were found. Refresh and try again."
+              : "No employer sources available. Add boards in Discover or Settings.",
           );
         }
         const existingJobs = await db.job.findMany({
@@ -2127,16 +2218,20 @@ export class AppService {
         );
         const profile = o.profile as unknown as Profile;
         const modes = o.modes as unknown as CareerMode[];
+        const batchLimit = clampDailyTarget(settings.dailyTarget);
         const result = await crawlBoards({
           sources,
           profile,
           modes,
           title,
           workplace,
+          prompt: d.prompt || "",
+          keywords: intent.keywords || [],
           postedWithin: (d.postedWithin || "7d") as PostedWithin,
           modeId: d.modeId || modes[0]?.id || "fullstack",
           existingUrls,
           existingSourceKeys,
+          resultLimit: batchLimit,
         });
         const savedJobs = await db.job.findMany({
           where: { url: { in: result.jobs.map((job) => canonicalUrl(job.url)) } },
@@ -2217,6 +2312,31 @@ export class AppService {
       case "studio.batch.start": {
         const existing = await getStudioBatch(d.requestId);
         if (existing) return { batch: existing };
+        const settings = o.settings as unknown as Settings;
+        const batchLimit = clampDailyTarget(settings.dailyTarget);
+        if (d.jobs.length > batchLimit) {
+          throw new BadRequestException(
+            `Generate at most ${batchLimit} resumes at a time (Settings → Max jobs per batch).`,
+          );
+        }
+        // Require each posting to already be saved into Applications.
+        const urls = d.jobs.map((j: { url: string }) => canonicalUrl(j.url));
+        const saved = await db.job.findMany({
+          where: { url: { in: urls } },
+          select: {
+            url: true,
+            application: { select: { id: true } },
+          },
+        });
+        const savedUrls = new Set(
+          saved.filter((j) => j.application).map((j) => j.url),
+        );
+        const unsaved = urls.filter((u: string) => !savedUrls.has(u));
+        if (unsaved.length) {
+          throw new BadRequestException(
+            "Save selected jobs to Applications first, then generate resumes.",
+          );
+        }
         const library = await this.hydrateLibraryResume(
           d.libraryResumeId,
           o.portfolioDraft as unknown as Portfolio,
@@ -2225,6 +2345,7 @@ export class AppService {
           throw new BadRequestException("Choose a Resume Studio library resume with readable text.");
         return { batch: await startStudioBatch({
           ...d,
+          jobs: d.jobs.slice(0, batchLimit),
           source: mapLibraryItem(library).structured,
           profile: o.profile as unknown as Profile,
           modes: o.modes as unknown as CareerMode[],
@@ -2294,7 +2415,7 @@ export class AppService {
         const workplace = (intent.workplace || d.workplace) as WorkplaceType;
         const nextSettings: Settings = {
           ...settings,
-          dailyTarget: 10,
+          dailyTarget: clampDailyTarget(settings.dailyTarget),
           discoveryTitle: title,
           discoveryWorkplace: workplace,
           discoveryPrompt: d.prompt || "",
@@ -2445,6 +2566,24 @@ export class AppService {
         method: "parsed" as const,
       };
     }
+    let aggregatorHost = "";
+    try {
+      aggregatorHost = new URL(
+        /^https?:\/\//i.test(url) ? url : `https://${url}`,
+      ).hostname.replace(/^www\./, "");
+    } catch {
+      aggregatorHost = "";
+    }
+    if (aggregatorHost && isAggregatorHost(aggregatorHost)) {
+      const brand = humanizeBoard(aggregatorHost.split(".")[0] || "that site");
+      return {
+        sources: [] as BoardSpec[],
+        note:
+          `Recognized ${brand} from the URL — JobNester can’t crawl ${brand} job feeds. ` +
+          "Open a role on that site, then paste the company’s Greenhouse, Lever, or Ashby apply link instead.",
+        method: "unsupported",
+      };
+    }
     try {
       const resolved = await aiRequest(
         "/v1/jobs/resolve-source",
@@ -2481,19 +2620,9 @@ export class AppService {
       /* fall through */
     }
     try {
-      const host = new URL(
+      const host = aggregatorHost || new URL(
         /^https?:\/\//i.test(url) ? url : `https://${url}`,
       ).hostname.replace(/^www\./, "");
-      if (isAggregatorHost(host)) {
-        const existing = await db.source.findMany({
-          select: { provider: true, board: true },
-        });
-        return {
-          sources: boardsNotIn(CURATED_BOARDS, existing, 3),
-          note: "Aggregator URLs aren’t direct ATS feeds — mapped to crawlable employer boards.",
-          method: "suggested",
-        };
-      }
       const guess = host.split(".")[0].replace(/[^a-zA-Z0-9_-]/g, "");
       if (guess) {
         return {

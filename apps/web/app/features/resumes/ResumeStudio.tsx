@@ -854,55 +854,78 @@ export function ResumeStudio({
 
       {hasResult && activeDraft && (
         <section className="panel discover-results studio-results">
-          <div className="panel-header">
-            <div>
-              <h2>Enriched resume</h2>
-              {activeDraft.jobId && <p>{activeDraft.name}</p>}
-              <p>Live preview matches the downloadable PDF.</p>
-            </div>
-            <div className="discover-results-actions">
+          <div className="studio-results-header">
+            <div className="studio-results-title">
+              <div>
+                <h2>Enriched resume</h2>
+                {activeDraft.jobId && (
+                  <p className="studio-results-job">{activeDraft.name}</p>
+                )}
+                <p className="studio-results-meta">
+                  Live preview matches the downloadable PDF.
+                </p>
+              </div>
               {activeDraft.jobId && (
-                <a href="/jobs" className="btn secondary small">Back to Discover</a>
+                <a href="/jobs" className="btn secondary small">
+                  Back to Discover
+                </a>
               )}
+            </div>
+            <div className="studio-results-toolbar">
               {versions.length > 1 && (
-                <select aria-label="Resume version" value={activeDraft.id}
-                  onChange={(e) => window.location.assign(`/studio?draft=${encodeURIComponent(e.target.value)}`)}>
-                  {versions.map((version, index) => (
-                    <option key={version.id} value={version.id}>
-                      {index === 0 ? "Latest" : `Version ${versions.length - index}`} · {new Date(version.createdAt).toLocaleString()}
-                    </option>
-                  ))}
-                </select>
+                <label className="studio-results-version">
+                  <span>Version</span>
+                  <select
+                    aria-label="Resume version"
+                    value={activeDraft.id}
+                    onChange={(e) =>
+                      window.location.assign(
+                        `/studio?draft=${encodeURIComponent(e.target.value)}`,
+                      )
+                    }
+                  >
+                    {versions.map((version, index) => (
+                      <option key={version.id} value={version.id}>
+                        {index === 0
+                          ? "Latest"
+                          : `Version ${versions.length - index}`}{" "}
+                        · {new Date(version.createdAt).toLocaleString()}
+                      </option>
+                    ))}
+                  </select>
+                </label>
               )}
-              <Button
-                small
-                secondary
-                disabled={editSaving || chatBusy}
-                onClick={openEditChooser}
-              >
-                <Pencil size={14} aria-hidden="true" />
-                Re-edit
-              </Button>
-              <Button
-                small
-                secondary
-                disabled={previewLoading && !previewPdfUrl && !previewHtmlDoc}
-                onClick={expandInBrowser}
-              >
-                <Eye size={14} aria-hidden="true" />
-                Expand
-              </Button>
-              <Button
-                small
-                disabled={downloading}
-                onClick={() => void downloadResume(activeDraft)}
-              >
-                <Download size={14} aria-hidden="true" />
-                {downloading ? "Downloading…" : "Download PDF"}
-              </Button>
-              <Button small secondary onClick={resetToCompose}>
-                New resume
-              </Button>
+              <div className="studio-results-actions">
+                <Button
+                  small
+                  secondary
+                  disabled={editSaving || chatBusy}
+                  onClick={openEditChooser}
+                >
+                  <Pencil size={14} aria-hidden="true" />
+                  Re-edit
+                </Button>
+                <Button
+                  small
+                  secondary
+                  disabled={previewLoading && !previewPdfUrl && !previewHtmlDoc}
+                  onClick={expandInBrowser}
+                >
+                  <Eye size={14} aria-hidden="true" />
+                  Expand
+                </Button>
+                <Button
+                  small
+                  disabled={downloading}
+                  onClick={() => void downloadResume(activeDraft)}
+                >
+                  <Download size={14} aria-hidden="true" />
+                  {downloading ? "Downloading…" : "Download PDF"}
+                </Button>
+                <Button small secondary onClick={resetToCompose}>
+                  New resume
+                </Button>
+              </div>
             </div>
           </div>
 

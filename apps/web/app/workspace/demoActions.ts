@@ -112,10 +112,13 @@ function resolveDemoUrl(raw: string): {
       host,
     )
   ) {
+    const brand = humanizeDemoBoard(host.split(".")[0] || "that site");
     return {
-      sources: DEMO_AI_SOURCES.slice(0, 3),
-      note: "Aggregator URLs aren’t direct ATS feeds — mapped to crawlable employer boards.",
-      method: "suggested",
+      sources: [],
+      note:
+        `Recognized ${brand} from the URL — JobNester can’t crawl ${brand} job feeds. ` +
+        "Open a role on that site, then paste the company’s Greenhouse, Lever, or Ashby apply link instead.",
+      method: "unsupported",
     };
   }
   if (host) {
@@ -280,7 +283,7 @@ function demoAction(s: AppState, action: string, d: any): AppState {
   if (action === "discovery.search") {
     n.settings = {
       ...n.settings,
-      dailyTarget: 10,
+      dailyTarget: Math.min(10, Math.max(1, Number(d.dailyTarget) || 10)),
       discoveryTitle: d.title,
       discoveryWorkplace: d.workplace,
       discoveryPrompt: d.prompt || "",
@@ -562,16 +565,32 @@ function demoAction(s: AppState, action: string, d: any): AppState {
       (n as any).__lastSourceResolve = resolved;
     } else {
       const added: typeof specs = [];
+      const savedRows: {
+        id: string;
+        company: string;
+        provider: string;
+        board: string;
+        enabled: boolean;
+      }[] = [];
       for (const source of specs) {
-        if (
-          n.sources.some(
-            (s) =>
-              s.provider === source.provider &&
-              s.board.toLowerCase() === source.board.toLowerCase(),
-          )
-        )
+        const existing = n.sources.find(
+          (s) =>
+            s.provider === source.provider &&
+            s.board.toLowerCase() === source.board.toLowerCase(),
+        );
+        if (existing) {
+          existing.enabled = true;
+          if (d.company) existing.company = String(d.company).trim() || existing.company;
+          savedRows.push({
+            id: existing.id,
+            company: existing.company,
+            provider: existing.provider,
+            board: existing.board,
+            enabled: existing.enabled,
+          });
           continue;
-        n.sources.push({
+        }
+        const row = {
           id: crypto.randomUUID(),
           company: String(d.company || "").trim() || source.company,
           provider: source.provider,
@@ -579,16 +598,29 @@ function demoAction(s: AppState, action: string, d: any): AppState {
           enabled: true,
           lastRun: null,
           lastError: null,
-        });
+        };
+        n.sources.push(row);
         added.push(source);
+        savedRows.push({
+          id: row.id,
+          company: row.company,
+          provider: row.provider,
+          board: row.board,
+          enabled: row.enabled,
+        });
       }
+      const resolvedMeta = parsed
+        ? {
+            note: `Detected ${specs[0]?.provider} board “${specs[0]?.board}”.`,
+            method: "parsed",
+          }
+        : resolveDemoUrl(url);
       (n as any).__lastSourceAdd = {
         added,
-        count: added.length,
-        note: parsed
-          ? `Detected ${specs[0]?.provider} board “${specs[0]?.board}”.`
-          : resolveDemoUrl(url).note,
-        method: parsed ? "parsed" : "suggested",
+        count: added.length || savedRows.length,
+        note: resolvedMeta.note,
+        method: parsed ? "parsed" : resolvedMeta.method,
+        sources: savedRows,
       };
     }
   }
@@ -772,6 +804,32 @@ function demoAction(s: AppState, action: string, d: any): AppState {
       plainText = plainTextFromStructured(structured);
       atsFit = scoreAtsFit(plainText, jdText, keywords);
     }
+    const jdTitle =
+      emphasis.find((t) =>
+        /\b(engineer|developer|architect|manager|designer|scientist|analyst)\b/i.test(
+          t,
+        ),
+      ) ||
+      jdText
+        .split(/\n/)
+        .map((l: string) => l.trim())
+        .find(
+          (l: string) =>
+            l.length > 3 &&
+            l.length < 120 &&
+            /\b(engineer|developer|architect|manager|designer|scientist|analyst)\b/i.test(
+              l,
+            ),
+        ) ||
+      "Software Engineer";
+    const tailored = tailorStudioResumeForJob(
+      structured,
+      { title: jdTitle, description: jdText },
+      structured,
+    );
+    structured = tailored.structured;
+    plainText = tailored.plainText;
+    atsFit = tailored.atsFit;
     const draft = {
       id: crypto.randomUUID(),
       libraryResumeId: library.id,

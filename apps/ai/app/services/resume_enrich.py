@@ -13,13 +13,17 @@ from app.services.llm import llm_json
 SYSTEM = """You are an expert resume editor. Tailor the provided resume to THIS job description so it reads like a strong human-written match — not a generic template and not an ATS keyword dump.
 
 Hard rules:
-- Keep the same title, section order, headings, employers, job titles, dates, schools, and credentials.
-- Do NOT invent employers, titles, dates, degrees, certifications, tools, or projects the source does not support.
+- Keep the same section order, headings, employers, dates, schools, and credentials.
+- DO change the top professional title / headline under the candidate name to match the JD job title (e.g. "Software Engineer" → "Senior Full-Stack Engineer").
+- Soft-retitle up to the 2 most recent Experience role headers toward the JD title when they are the same role family (engineer/developer/etc.). Keep employers and dates unchanged.
+- Rewrite a few bullets under each recent role so they mirror JD responsibilities and keywords — only where the source experience truthfully supports it.
+- Do NOT invent employers, employers' products, dates, degrees, certifications, tools, or projects the source does not support.
 - Do NOT replace the resume with a short stub, summary-only doc, or placeholder text.
 - Keep roughly the same length and density; edit in place rather than rewriting from scratch.
-- Mirror the submitted JD's language: rewrite Professional Summary, Technical Skills, and experience bullets so JD tech/tool/compliance phrases appear naturally where supported by the source.
-- Spread keywords across the document: some in Technical Skills (normal categorized lines like "Cloud & Platform: …"), others inside existing company bullets as natural sentences.
-- NEVER add lines labeled "ATS focus", "ATS keywords", "Keyword coverage", or similar. That looks fake and suspicious.
+- Mirror the submitted JD's language: rewrite Professional Summary, Technical Skills / expertise, and experience bullets so JD tech/tool/compliance phrases appear naturally where supported by the source.
+- Put JD tech terms into the EXISTING Technical Skills section — merge into the main skills line at the top. Do NOT create separate labeled lines like "Cloud & Platform:", "Tools:", "Identity & Security:", or "Compliance:".
+- Spread remaining keywords into existing company bullets as natural sentences.
+- NEVER add lines labeled "ATS focus", "ATS keywords", "Keyword coverage", "Tools:", or similar. That looks fake and suspicious.
 - Prefer the JD's wording when the candidate already did equivalent work (e.g. JWT/OAuth => SSO/OIDC when source supports auth integrations; AWS IAM/S3 => AWS operations).
 - Move JD-relevant skills earlier inside existing Skills lines when they already appear.
 - If boldTerms/atsKeywords are provided, weave those exact phrases into summary/skills/bullets where truthful and mark those runs bold=true.
@@ -188,15 +192,22 @@ def _extract_jd_keywords(jd: str, limit: int = 36) -> list[str]:
             found.append(t)
 
     for m in re.finditer(
-        r"\b(?:Senior Full-Stack Engineer|Full-Stack Engineer|Full-Stack|"
-        r"Software Engineer|Backend Engineer|Frontend Engineer|AWS|ECS|Lambda|IAM|"
-        r"GCP|Azure|Kubernetes|Docker|Terraform|Python|TypeScript|JavaScript|Java|"
-        r"Go|Rust|Node\.?js|React|Next\.?js|NestJS|FastAPI|LangChain|LangGraph|"
-        r"OpenAI|Claude(?: Code)?|Gemini|RAG|pgvector|PostgreSQL|MongoDB|Redis|"
-        r"Kafka|GraphQL|REST|CI\/CD|DevOps|MLOps|LLM|NLP|PyTorch|TensorFlow|Helm|"
-        r"Prometheus|Grafana|OAuth(?:2)?|OIDC|SAML|SSO|Active Directory|JWT|RBAC|"
+        r"\b(?:Senior Full-Stack Engineer|Full-Stack Engineer|Full-Stack Developer|"
+        r"Full-Stack|Software Engineer|Backend Engineer|Frontend Engineer|"
+        r"Platform Engineer|Staff Engineer|Principal Engineer|Solutions Architect|"
+        r"AWS|Amazon Web Services|ECS|EKS|EC2|S3|SQS|SNS|Lambda|IAM|CloudFormation|"
+        r"GCP|Google Cloud|Azure|Kubernetes|Docker|Terraform|Ansible|"
+        r"Python|TypeScript|JavaScript|Java|Go|Golang|Rust|C\+\+|C#|\.NET|"
+        r"Node\.?js|React(?:\.js)?|Next\.?js|Vue(?:\.js)?|Angular|NestJS|"
+        r"Express(?:\.js)?|FastAPI|Django|Flask|Spring Boot|"
+        r"LangChain|LangGraph|OpenAI|Claude(?: Code)?|Anthropic|Gemini|RAG|pgvector|"
+        r"PostgreSQL|MySQL|MongoDB|DynamoDB|Redis|Kafka|RabbitMQ|GraphQL|REST|gRPC|"
+        r"CI\/CD|GitHub Actions|GitLab CI|Jenkins|DevOps|MLOps|LLM|NLP|"
+        r"PyTorch|TensorFlow|Helm|Prometheus|Grafana|Datadog|"
+        r"OAuth(?:2)?|OIDC|SAML|SSO|Active Directory|JWT|RBAC|"
         r"SOC\s?2|HIPAA|ISO\s?13485|DICOM|WebGL|three\.js|Unity(?: WebGL)?|"
-        r"FDA(?:-cleared)?|VR|Authentication)\b",
+        r"FDA(?:-cleared)?|VR|Authentication|Authorization|"
+        r"Microservices|Serverless|Agile|Scrum)\b",
         text,
         flags=re.I,
     ):
@@ -218,7 +229,9 @@ def _line_text(line: Any) -> str:
 def _is_ats_dump(text: str) -> bool:
     return bool(
         re.match(
-            r"^\s*(ATS\s*focus|ATS\s*keywords?|Keyword\s*coverage)\s*:",
+            r"^\s*(ATS\s*focus|ATS\s*keywords?|Keyword\s*coverage|"
+            r"Cloud\s*&\s*Platform|Identity\s*&\s*Security|Compliance|"
+            r"Graphics\s*&\s*Imaging|Tools)\s*:",
             text or "",
             flags=re.I,
         )
@@ -235,53 +248,42 @@ def _is_role_title(term: str) -> bool:
     )
 
 
-def _group_skill_keywords(terms: list[str]) -> list[tuple[str, list[str]]]:
-    buckets: list[tuple[str, re.Pattern[str], list[str]]] = [
-        (
-            "Cloud & Platform",
-            re.compile(
-                r"^(AWS|Amazon Web Services|ECS|Lambda|IAM|GCP|Google Cloud|Azure|"
-                r"Kubernetes|Docker|Terraform|CI/CD|DevOps)$",
-                re.I,
-            ),
-            [],
-        ),
-        (
-            "Identity & Security",
-            re.compile(
-                r"^(SSO|OIDC|SAML|OAuth(?:2)?|Active Directory|JWT|RBAC|"
-                r"Authentication|Authorization)$",
-                re.I,
-            ),
-            [],
-        ),
-        (
-            "Compliance",
-            re.compile(r"^(SOC\s?2|HIPAA|ISO\s?13485|FDA(?:-cleared)?)$", re.I),
-            [],
-        ),
-        (
-            "Graphics & Imaging",
-            re.compile(r"^(WebGL|three\.js|Unity(?: WebGL)?|DICOM|VR)$", re.I),
-            [],
-        ),
-    ]
-    other: list[str] = []
+def _merge_into_main_skills(skills: dict[str, Any], terms: list[str]) -> None:
+    lines = list(skills.get("lines") or [])
+    extras = []
     for term in terms:
-        if _is_role_title(term):
+        t = (term or "").strip()
+        if not t:
             continue
-        placed = False
-        for _label, pattern, items in buckets:
-            if pattern.match(term):
-                items.append(term)
-                placed = True
+        if any(t.lower() in _line_text(line).lower() for line in lines):
+            continue
+        extras.append(t)
+    if not extras:
+        return
+
+    target_idx = None
+    for i, line in enumerate(lines):
+        text = _line_text(line).strip()
+        if text and not re.match(r"^[A-Za-z][A-Za-z0-9 &/+.-]{0,40}:\s*", text):
+            target_idx = i
+            break
+    if target_idx is None:
+        for i, line in enumerate(lines):
+            if _line_text(line).strip():
+                target_idx = i
                 break
-        if not placed:
-            other.append(term)
-    out = [(label, items) for label, _p, items in buckets if items]
-    if other:
-        out.append(("Tools", other))
-    return out
+
+    joined = ", ".join(extras)
+    if target_idx is not None:
+        current = _line_text(lines[target_idx]).rstrip()
+        sep = " " if re.search(r"[,·|•]$", current) else ", "
+        lines[target_idx] = [{"text": f"{current}{sep}{joined}", "bold": False}]
+        if target_idx > 0:
+            main = lines.pop(target_idx)
+            lines.insert(0, main)
+    else:
+        lines.insert(0, [{"text": joined, "bold": False}])
+    skills["lines"] = lines
 
 
 def _natural_bullet(chunk: list[str], role_index: int) -> str:
@@ -317,13 +319,21 @@ def _natural_bullet(chunk: list[str], role_index: int) -> str:
 def _weave_missing_keywords(doc: dict[str, Any], keywords: list[str]) -> dict[str, Any]:
     out = deepcopy(doc)
     sections = out.get("sections") or []
-    # Strip suspicious ATS dump lines from any prior pass.
+    salvaged: list[str] = []
+    # Strip ATS / fake category dump lines; keep their terms for the main skills line.
     for section in sections:
-        section["lines"] = [
-            line
-            for line in (section.get("lines") or [])
-            if not _is_ats_dump(_line_text(line))
-        ]
+        kept = []
+        for line in section.get("lines") or []:
+            text = _line_text(line)
+            if not _is_ats_dump(text):
+                kept.append(line)
+                continue
+            after = re.sub(r"^[^:]+:\s*", "", text).strip()
+            for part in re.split(r"[,|;·•]", after):
+                t = part.strip()
+                if t:
+                    salvaged.append(t)
+        section["lines"] = kept
 
     hay = plain_text_of(out).lower()
     missing = [
@@ -333,6 +343,11 @@ def _weave_missing_keywords(doc: dict[str, Any], keywords: list[str]) -> dict[st
         and len(k.strip()) >= 2
         and k.strip().lower() not in hay
     ][:24]
+    for term in salvaged:
+        if term.lower() not in hay and all(
+            term.lower() != m.lower() for m in missing
+        ):
+            missing.append(term)
     if not missing:
         return out
 
@@ -357,23 +372,7 @@ def _weave_missing_keywords(doc: dict[str, Any], keywords: list[str]) -> dict[st
     skill_terms = tech_terms[:skill_count]
     experience_terms = tech_terms[skill_count:] + role_terms
 
-    for label, items in _group_skill_keywords(skill_terms):
-        existing_idx = None
-        for i, line in enumerate(skills["lines"]):
-            if re.match(rf"^\s*{re.escape(label)}\s*:", _line_text(line), flags=re.I):
-                existing_idx = i
-                break
-        if existing_idx is not None:
-            current = _line_text(skills["lines"][existing_idx]).rstrip()
-            extras = [t for t in items if t.lower() not in current.lower()]
-            if extras:
-                skills["lines"][existing_idx] = [
-                    {"text": f"{current}, {', '.join(extras)}", "bold": False}
-                ]
-        else:
-            skills["lines"].append(
-                [{"text": f"{label}: {', '.join(items)}", "bold": False}]
-            )
+    _merge_into_main_skills(skills, skill_terms)
 
     hay = plain_text_of(out).lower()
     still = [t for t in experience_terms if t.lower() not in hay]
@@ -391,10 +390,7 @@ def _weave_missing_keywords(doc: dict[str, Any], keywords: list[str]) -> dict[st
             break
 
     if experience is None:
-        for label, items in _group_skill_keywords(still):
-            skills["lines"].append(
-                [{"text": f"{label}: {', '.join(items)}", "bold": False}]
-            )
+        _merge_into_main_skills(skills, still)
         return out
 
     lines = list(experience.get("lines") or [])
@@ -433,9 +429,7 @@ def _weave_missing_keywords(doc: dict[str, Any], keywords: list[str]) -> dict[st
 
     leftover = [t for chunk in chunks[len(role_breaks) :] for t in chunk]
     if leftover:
-        skills["lines"].append(
-            [{"text": f"Tools: {', '.join(leftover)}", "bold": False}]
-        )
+        _merge_into_main_skills(skills, leftover)
     experience["lines"] = lines
     return out
 

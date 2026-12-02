@@ -81,6 +81,10 @@ const KNOWN_COMPANY_NAMES: Record<string, string> = {
   scaleai: "Scale AI",
   "perplexity-ai": "Perplexity",
   huggingface: "Hugging Face",
+  jobright: "Jobright",
+  linkedin: "LinkedIn",
+  indeed: "Indeed",
+  glassdoor: "Glassdoor",
 };
 
 export function isAggregatorHost(host: string): boolean {

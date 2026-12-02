@@ -1,5 +1,6 @@
 import {
   DISCOVER_STUDIO_BATCH_LIMIT,
+  clampDailyTarget,
   fingerprint,
   jobWorkplace,
   matchAll,
@@ -31,6 +32,8 @@ export async function crawlBoards(opts: {
   existingSourceKeys: Set<string>;
   perSourceLimit?: number;
   resultLimit?: number;
+  prompt?: string;
+  keywords?: string[];
 }): Promise<{
   jobs: CrawlCandidate[];
   crawled: number;
@@ -38,7 +41,9 @@ export async function crawlBoards(opts: {
   sourceErrors: { company: string; message: string }[];
 }> {
   const perSource = opts.perSourceLimit ?? 40;
-  const resultLimit = opts.resultLimit ?? DISCOVER_STUDIO_BATCH_LIMIT;
+  const resultLimit = clampDailyTarget(
+    opts.resultLimit ?? DISCOVER_STUDIO_BATCH_LIMIT,
+  );
   const sourceErrors: { company: string; message: string }[] = [];
   const cleaned: Job[] = [];
 
@@ -77,6 +82,8 @@ export async function crawlBoards(opts: {
       modeId: opts.modeId || opts.modes[0]?.id || "fullstack",
       workplace: opts.workplace,
       title: opts.title,
+      prompt: opts.prompt || "",
+      keywords: opts.keywords || [],
       postedWithin: opts.postedWithin,
       limit: resultLimit,
     },
