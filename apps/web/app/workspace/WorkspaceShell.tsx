@@ -459,7 +459,13 @@ export default function Workspace({
           return { ok: true, item: (next as any).__lastLibraryItem };
         if (action === "studio.jd.scrape")
           return { ok: true, ...(next as any).__lastScrape };
-        if (action === "studio.enrich" || action === "studio.publish")
+        if (action === "studio.enrich")
+          return {
+            ok: true,
+            draft: (next as any).__lastStudioDraft,
+            atsFit: (next as any).__lastStudioAtsFit,
+          };
+        if (action === "studio.publish")
           return { ok: true, draft: (next as any).__lastStudioDraft };
         if (action === "studio.updateDraft")
           return {

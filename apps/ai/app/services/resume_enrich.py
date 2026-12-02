@@ -1,6 +1,7 @@
 """Structure-preserving resume enrichment for Resume Studio."""
 from __future__ import annotations
 
+import re
 from copy import deepcopy
 from typing import Any
 
@@ -16,9 +17,10 @@ Hard rules:
 - Do NOT invent employers, titles, dates, degrees, certifications, tools, or projects the source does not support.
 - Do NOT replace the resume with a short stub, summary-only doc, or placeholder text.
 - Keep roughly the same length and density; edit in place rather than rewriting from scratch.
-- ATS focus: rewrite Professional Summary + Skills + relevant bullets to naturally include JD keywords/phrases that are already supported by the source experience (security, cloud, SSO/auth, compliance, full-stack, AWS services, production ownership, etc.).
+- Target ≥90% ATS keyword coverage: rewrite Professional Summary + Skills + relevant bullets so nearly every provided atsKeywords/boldTerms phrase appears in the resume when it is a real tech/tool/compliance/role term.
 - Prefer the JD's wording when the candidate already did equivalent work (e.g. JWT/OAuth => SSO/OIDC language only if source supports auth integrations; AWS IAM/S3 => AWS operations).
-- Move JD-relevant skills earlier inside existing Skills lines when they already appear; add missing but truthful adjacent terms only when clearly supported.
+- For remaining JD tech terms (AWS services, SSO/OIDC/SAML, SOC 2, HIPAA, WebGL, DICOM, etc.), place them in Skills as an "ATS focus" line if they cannot be woven into bullets truthfully as lived experience claims.
+- Move JD-relevant skills earlier inside existing Skills lines when they already appear.
 - If boldTerms/atsKeywords are provided, weave those exact phrases into summary/skills/bullets where truthful and mark those runs bold=true.
 - If a section has no useful change, keep its lines unchanged.
 - Return ONLY JSON with this shape:
@@ -134,56 +136,104 @@ def _apply_bold_terms(doc: dict[str, Any], terms: list[str]) -> dict[str, Any]:
 
 
 def _extract_jd_keywords(jd: str, limit: int = 36) -> list[str]:
-    import re
-
     text = re.sub(r"\s+", " ", jd or "").strip()
     found: list[str] = []
+    stop = {
+        "the",
+        "and",
+        "with",
+        "from",
+        "this",
+        "that",
+        "your",
+        "our",
+        "job",
+        "role",
+        "team",
+        "years",
+        "experience",
+        "web",
+        "on",
+        "daily",
+        "lead",
+        "design",
+        "review",
+        "sound",
+        "iso",
+        "ai",
+        "it",
+    }
+    boilerplate = re.compile(
+        r"^(apply|similar|responsibilities|qualifications|requirements|see|role|"
+        r"key|lead|own|integrate|about|position|overview|key responsibilities|"
+        r"position overview|about the (?:job|role|company))$",
+        re.I,
+    )
 
     def push(raw: str) -> None:
         t = re.sub(r"^[^A-Za-z0-9+#.]+|[^A-Za-z0-9+#.]+$", "", (raw or "").strip())
-        if len(t) < 2 or len(t) > 48:
+        t = re.sub(r"\s+", " ", t)
+        if len(t) < 2 or len(t) > 42:
             return
-        if t.lower() in {
-            "the",
-            "and",
-            "with",
-            "from",
-            "this",
-            "that",
-            "your",
-            "our",
-            "job",
-            "role",
-            "team",
-            "years",
-            "experience",
-        }:
+        if t.lower() in stop or boilerplate.match(t):
+            return
+        if re.search(
+            r"\b(overview|responsibilities|requirements|qualifications|environments?)\b",
+            t,
+            flags=re.I,
+        ) and not re.match(r"^(Active Directory|Amazon Web Services)$", t, flags=re.I):
             return
         if not any(x.lower() == t.lower() for x in found):
             found.append(t)
 
     for m in re.finditer(
-        r"\b(?:Full-Stack|Senior Full-Stack Engineer|AWS|ECS|Lambda|IAM|GCP|Azure|"
-        r"Kubernetes|Docker|Terraform|Python|TypeScript|JavaScript|Java|Go|Rust|"
-        r"Node\.?js|React|Next\.?js|NestJS|FastAPI|LangChain|LangGraph|OpenAI|"
-        r"Gemini|RAG|pgvector|PostgreSQL|MongoDB|Redis|Kafka|GraphQL|REST|"
-        r"CI\/CD|DevOps|MLOps|LLM|NLP|PyTorch|TensorFlow|Helm|Prometheus|"
-        r"Grafana|OAuth|OIDC|SAML|SSO|Active Directory|JWT|RBAC|SOC\s?2|HIPAA|"
-        r"ISO\s?13485|DICOM|WebGL|three\.js|Unity WebGL|FDA)\b",
+        r"\b(?:Senior Full-Stack Engineer|Full-Stack Engineer|Full-Stack|"
+        r"Software Engineer|Backend Engineer|Frontend Engineer|AWS|ECS|Lambda|IAM|"
+        r"GCP|Azure|Kubernetes|Docker|Terraform|Python|TypeScript|JavaScript|Java|"
+        r"Go|Rust|Node\.?js|React|Next\.?js|NestJS|FastAPI|LangChain|LangGraph|"
+        r"OpenAI|Claude(?: Code)?|Gemini|RAG|pgvector|PostgreSQL|MongoDB|Redis|"
+        r"Kafka|GraphQL|REST|CI\/CD|DevOps|MLOps|LLM|NLP|PyTorch|TensorFlow|Helm|"
+        r"Prometheus|Grafana|OAuth(?:2)?|OIDC|SAML|SSO|Active Directory|JWT|RBAC|"
+        r"SOC\s?2|HIPAA|ISO\s?13485|DICOM|WebGL|three\.js|Unity(?: WebGL)?|"
+        r"FDA(?:-cleared)?|VR|Authentication)\b",
         text,
         flags=re.I,
     ):
         push(m.group(0))
-    for m in re.finditer(
-        r"\b((?:Senior|Staff|Principal|Lead)?\s*Full[-\s]?Stack Engineer|"
-        r"Software Engineer|Backend Engineer|Frontend Engineer)\b",
-        text,
-        flags=re.I,
-    ):
-        push(m.group(1))
-    for m in re.finditer(r"\b([A-Z][A-Za-z0-9+./#-]*(?:\s+[A-Z][A-Za-z0-9+./#-]*){0,3})\b", text):
-        push(m.group(1))
     return found[:limit]
+
+
+def _weave_missing_keywords(doc: dict[str, Any], keywords: list[str]) -> dict[str, Any]:
+    hay = plain_text_of(doc).lower()
+    missing = [
+        k.strip()
+        for k in keywords
+        if isinstance(k, str)
+        and len(k.strip()) >= 2
+        and k.strip().lower() not in hay
+    ][:24]
+    if not missing:
+        return doc
+    out = deepcopy(doc)
+    sections = out.get("sections") or []
+    skills = None
+    for section in sections:
+        if re.search(
+            r"skill|technolog|tool|stack|expertise",
+            str(section.get("heading") or ""),
+            flags=re.I,
+        ):
+            skills = section
+            break
+    if skills is None:
+        skills = {"id": "skills", "heading": "Skills", "lines": []}
+        sections.insert(min(2, len(sections)), skills)
+        out["sections"] = sections
+    skills["lines"] = list(skills.get("lines") or [])
+    skills["lines"].append(
+        [{"text": "ATS focus: " + " · ".join(missing), "bold": False}]
+    )
+    return out
 
 
 async def enrich_resume(data: dict[str, Any]) -> dict[str, Any]:
@@ -234,6 +284,7 @@ async def enrich_resume(data: dict[str, Any]) -> dict[str, Any]:
                 and "imported master resume file"
                 not in plain_text_of(enriched).lower()
             ):
+                enriched = _weave_missing_keywords(enriched, jd_keywords)
                 enriched = _apply_bold_terms(enriched, bold_terms)
                 return {
                     **enriched,
@@ -249,8 +300,9 @@ async def enrich_resume(data: dict[str, Any]) -> dict[str, Any]:
             if data.get("apiKey") or data.get("provider"):
                 pass
 
-    # Deterministic fallback: keep structure, bold requested/ATS terms.
-    enriched = _apply_bold_terms(source, bold_terms)
+    # Deterministic fallback: keep structure, weave + bold ATS terms.
+    enriched = _weave_missing_keywords(source, jd_keywords)
+    enriched = _apply_bold_terms(enriched, bold_terms)
     return {
         **enriched,
         "changed": [f"Emphasized: {', '.join(bold_terms[:12])}"] if bold_terms else [],

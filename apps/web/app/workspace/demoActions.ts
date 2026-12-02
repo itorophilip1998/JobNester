@@ -10,6 +10,8 @@ import {
   plainTextFromStructured,
   applyBoldTerms,
   scoreAtsFit,
+  extractAtsKeywords,
+  weaveAtsKeywords,
 } from "@jobnester/core";
 
 function demoAction(s: AppState, action: string, d: any): AppState {
@@ -492,15 +494,34 @@ function demoAction(s: AppState, action: string, d: any): AppState {
     const jdText =
       d.jdText ||
       "We need TypeScript, React, and Node experience for a senior product engineering role.";
-    const structured = applyBoldTerms(library.structured, d.boldTerms || []);
+    const keywords = extractAtsKeywords(jdText);
+    const emphasis = Array.from(
+      new Map(
+        [...(d.boldTerms || []), ...keywords]
+          .map((t) => String(t).trim())
+          .filter(Boolean)
+          .map((t) => [t.toLowerCase(), t] as const),
+      ).values(),
+    );
+    let structured = applyBoldTerms(library.structured, emphasis);
+    let plainText = plainTextFromStructured(structured);
+    let atsFit = scoreAtsFit(plainText, jdText, keywords);
+    if (atsFit.score < 90 && atsFit.missing.length) {
+      structured = applyBoldTerms(
+        weaveAtsKeywords(structured, atsFit.missing),
+        emphasis,
+      );
+      plainText = plainTextFromStructured(structured);
+      atsFit = scoreAtsFit(plainText, jdText, keywords);
+    }
     const draft = {
       id: crypto.randomUUID(),
       libraryResumeId: library.id,
       name: `${library.name} · tailored`,
       jdUrl: d.jdUrl || "",
       jdText,
-      boldTerms: d.boldTerms || [],
-      plainText: plainTextFromStructured(structured),
+      boldTerms: emphasis,
+      plainText,
       structured,
       shareToken: null,
       publishedAt: null,
@@ -510,6 +531,7 @@ function demoAction(s: AppState, action: string, d: any): AppState {
     };
     n.studioDrafts.unshift(draft);
     (n as any).__lastStudioDraft = draft;
+    (n as any).__lastStudioAtsFit = atsFit;
   }
   if (action === "studio.publish") {
     const draft = (n.studioDrafts || []).find((x) => x.id === d.draftId);

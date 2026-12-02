@@ -18,7 +18,7 @@ import {
   type ResumeLibraryItem,
   type StudioDraft,
 } from "@jobnester/core";
-import { Button, Modal } from "../../ui/primitives";
+import { Button } from "../../ui/primitives";
 import { apiFetch } from "../../api-client";
 
 const API = process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "";
@@ -150,7 +150,6 @@ export function ResumeStudio({
   const [scanning, setScanning] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [downloading, setDownloading] = useState(false);
-  const [previewOpen, setPreviewOpen] = useState(false);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewPdfUrl, setPreviewPdfUrl] = useState<string | null>(null);
   const [previewHtmlDoc, setPreviewHtmlDoc] = useState<string | null>(null);
@@ -497,7 +496,6 @@ export function ResumeStudio({
 
   function resetToCompose() {
     setShowResults(false);
-    setPreviewOpen(false);
     setPreviewLoading(false);
     setPreviewHtmlDoc(null);
     if (previewUrlRef.current) {
@@ -583,6 +581,21 @@ export function ResumeStudio({
     } finally {
       setChatBusy(false);
     }
+  }
+
+  function expandInBrowser() {
+    if (previewPdfUrl) {
+      window.open(previewPdfUrl, "_blank", "noopener,noreferrer");
+      return;
+    }
+    if (previewHtmlDoc) {
+      const blob = new Blob([previewHtmlDoc], { type: "text/html;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      window.open(url, "_blank", "noopener,noreferrer");
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      return;
+    }
+    notify("Preview is still rendering — try Expand again in a moment.");
   }
 
   function renderLivePreview(expanded = false) {
@@ -829,7 +842,12 @@ export function ResumeStudio({
                 <Pencil size={14} aria-hidden="true" />
                 Re-edit
               </Button>
-              <Button small secondary onClick={() => setPreviewOpen(true)}>
+              <Button
+                small
+                secondary
+                disabled={previewLoading && !previewPdfUrl && !previewHtmlDoc}
+                onClick={expandInBrowser}
+              >
                 <Eye size={14} aria-hidden="true" />
                 Expand
               </Button>
@@ -976,9 +994,14 @@ export function ResumeStudio({
 
           {atsFit && (
             <div className="studio-ats-panel">
-              <div className="studio-ats-score">
-                <strong>{atsFit.score}%</strong>
-                <span>ATS match vs JD</span>
+              <div className="studio-ats-score-wrap">
+                <div
+                  className={`studio-ats-score${atsFit.score >= 90 ? " hot" : ""}`}
+                  aria-label={`ATS match ${atsFit.score} percent`}
+                >
+                  <strong>{atsFit.score}%</strong>
+                  <span>ATS match vs JD</span>
+                </div>
               </div>
               <div className="studio-ats-cols">
                 <div>
@@ -1020,18 +1043,6 @@ export function ResumeStudio({
             </div>
             <div className="studio-live-preview-stage">{renderLivePreview()}</div>
           </div>
-
-          {previewOpen && (
-            <Modal
-              title="Resume preview"
-              wide
-              onClose={() => setPreviewOpen(false)}
-            >
-              <div className="studio-live-preview-modal">
-                {renderLivePreview(true)}
-              </div>
-            </Modal>
-          )}
         </section>
       )}
     </div>

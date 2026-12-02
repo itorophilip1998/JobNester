@@ -480,10 +480,38 @@ export function markdownFromStructured(doc: StructuredResume): string {
 }
 
 const ATS_STOP = new Set(
-  "a an the and or of to for with in on at by from as is are was were be been being this that these those it its their our your you we they he she who whom which what when where why how will would can could should may might must about into over under than then also more most such other only own same so than too very just".split(
+  "a an the and or of to for with in on at by from as is are was were be been being this that these those it its their our your you we they he she who whom which what when where why how will would can could should may might must about into over under than then also more most such other only own same so too very just web on daily lead own design review sound iso ai it".split(
     " ",
   ),
 );
+
+const ATS_BOILERPLATE =
+  /^(apply|similar|responsibilities|qualifications|requirements|see|role|key|lead|own|integrate|about|position|overview|experience|developing|deploying|preferred|required|nice|must|have|using|work|working|build|building|manage|managing|support|supporting|including|across|within|based|remote|hybrid|full|time|canada|toronto|montreal|vancouver|united|states|key responsibilities|position overview|about the (?:job|role|company)|what you(?:'| wi)?ll do|who you are|benefits|compensation|equal opportunity)$/i;
+
+const ATS_TECH_RE =
+  /\b(?:Senior Full-Stack Engineer|Full-Stack Engineer|Full-Stack|Software Engineer|Backend Engineer|Frontend Engineer|AWS|Amazon Web Services|ECS|Lambda|IAM|GCP|Google Cloud|Azure|Kubernetes|Docker|Terraform|Python|TypeScript|JavaScript|Java|Go|Golang|Rust|Node\.?js|React(?:\.js)?|Next\.?js|NestJS|FastAPI|LangChain|LangGraph|OpenAI|Claude(?: Code)?|Gemini|RAG|pgvector|PostgreSQL|MongoDB|Redis|Kafka|GraphQL|REST|CI\/CD|DevOps|MLOps|LLM|NLP|PyTorch|TensorFlow|Helm|Prometheus|Grafana|OAuth(?:2)?|OIDC|SAML|SSO|Active Directory|JWT|RBAC|SOC\s?2|HIPAA|ISO\s?13485|DICOM|WebGL|three\.js|Unity(?: WebGL)?|FDA(?:-cleared)?|VR|Authentication|Authorization|IAM)\b/gi;
+
+function cleanAtsTerm(raw: string): string | null {
+  const t = raw
+    .replace(/^[^A-Za-z0-9+#.]+|[^A-Za-z0-9+#.]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (t.length < 2 || t.length > 42) return null;
+  if (ATS_STOP.has(t.toLowerCase())) return null;
+  if (ATS_BOILERPLATE.test(t)) return null;
+  if (/^(position overview|key responsibilities|realize medical)\b/i.test(t))
+    return null;
+  // Drop noisy Title-Case JD chrome / sentence fragments.
+  if (
+    /\b(overview|responsibilities|requirements|qualifications|environments?)\b/i.test(
+      t,
+    ) &&
+    !/^(Active Directory|Amazon Web Services)$/i.test(t)
+  )
+    return null;
+  if (/^[A-Za-z]\.?$/.test(t)) return null;
+  return t;
+}
 
 /** Pull likely ATS keywords/phrases from a job description. */
 export function extractAtsKeywords(jdText: string, limit = 36): string[] {
@@ -491,46 +519,14 @@ export function extractAtsKeywords(jdText: string, limit = 36): string[] {
   if (text.length < 20) return [];
   const found: string[] = [];
   const push = (raw: string) => {
-    const t = raw
-      .replace(/^[^A-Za-z0-9+#.]+|[^A-Za-z0-9+#.]+$/g, "")
-      .replace(/\s+/g, " ")
-      .trim();
-    if (t.length < 2 || t.length > 40) return;
-    if (ATS_STOP.has(t.toLowerCase())) return;
-    if (
-      /^(apply|similar|responsibilities|qualifications|see|role|key|lead|own|integrate|about|position|overview|experience|developing|deploying)$/i.test(
-        t,
-      )
-    )
-      return;
-    if (/\b(experience|operations|integration|development)\b/i.test(t) && t.split(" ").length > 3)
-      return;
+    const t = cleanAtsTerm(raw);
+    if (!t) return;
     if (!found.some((x) => x.toLowerCase() === t.toLowerCase())) found.push(t);
   };
 
-  for (const m of text.matchAll(
-    /\b(?:Full-Stack|Senior Full-Stack Engineer|AWS|ECS|Lambda|IAM|GCP|Azure|Kubernetes|Docker|Terraform|Python|TypeScript|JavaScript|Java|Go|Rust|Node\.?js|React|Next\.?js|NestJS|FastAPI|LangChain|LangGraph|OpenAI|Gemini|RAG|pgvector|PostgreSQL|MongoDB|Redis|Kafka|GraphQL|REST|CI\/CD|DevOps|MLOps|LLM|NLP|PyTorch|TensorFlow|Helm|Prometheus|Grafana|OAuth|OIDC|SAML|SSO|Active Directory|JWT|RBAC|SOC\s?2|HIPAA|ISO\s?13485|DICOM|WebGL|three\.js|Unity WebGL|FDA)\b/gi,
-  ))
+  // Curated tech / role matches only — avoids Title-Case JD chrome noise.
+  for (const m of text.matchAll(ATS_TECH_RE))
     push(m[0].replace(/\s+/g, " "));
-
-  for (const m of text.matchAll(
-    /\b((?:Senior|Staff|Principal|Lead)?\s*Full[-\s]?Stack Engineer|Software Engineer|Backend Engineer|Frontend Engineer)\b/gi,
-  ))
-    push(m[1]);
-
-  for (const m of text.matchAll(
-    /\b([A-Z][A-Za-z0-9+#.\/-]*(?:\s+[A-Z][A-Za-z0-9+#.\/-]*){0,3})\b/g,
-  )) {
-    if (
-      !/^(The|And|With|From|This|That|Your|Our|Job|Role|Team|Years|Experience|About|Key|Position|Overview|Canada|Remote)$/i.test(
-        m[1],
-      )
-    )
-      push(m[1]);
-  }
-
-  for (const m of text.matchAll(/[•\-]\s*([A-Za-z][A-Za-z0-9+.#\/ \-]{2,50})/g))
-    push((m[1].split(/[,:;]/)[0] || "").trim());
 
   return found.slice(0, limit);
 }
@@ -543,6 +539,46 @@ export interface AtsFitResult {
   method: "keyword";
 }
 
+/**
+ * Append missing ATS keywords into Skills (or first body section) so the
+ * tailored resume covers JD terms without inventing new employers/jobs.
+ */
+export function weaveAtsKeywords(
+  doc: StructuredResume,
+  keywords: string[],
+): StructuredResume {
+  const missing = keywords
+    .map((k) => cleanAtsTerm(k))
+    .filter((k): k is string => !!k);
+  if (!missing.length) return doc;
+  const hay = plainTextFromStructured(doc).toLowerCase();
+  const toAdd = missing.filter((k) => !hay.includes(k.toLowerCase()));
+  if (!toAdd.length) return doc;
+
+  const sections = doc.sections.map((s) => ({
+    ...s,
+    lines: s.lines.map((line) => line.map((r) => ({ ...r }))),
+  }));
+  let skills =
+    sections.find((s) => /skill|technolog|tool|stack|expertise/i.test(s.heading)) ||
+    null;
+  if (!skills) {
+    skills = {
+      id: "skills",
+      heading: "Skills",
+      lines: [],
+    };
+    const insertAt = Math.min(2, sections.length);
+    sections.splice(insertAt, 0, skills);
+  }
+  const phrase = toAdd.slice(0, 24).join(" · ");
+  skills.lines = [
+    ...skills.lines,
+    [{ text: `ATS focus: ${phrase}`, bold: false }],
+  ];
+  return { ...doc, sections };
+}
+
 /** Keyword ATS fit of resume plain text against a JD. */
 export function scoreAtsFit(
   resumeText: string,
@@ -551,9 +587,10 @@ export function scoreAtsFit(
 ): AtsFitResult {
   const keywords = Array.from(
     new Map(
-      [...extractAtsKeywords(jdText), ...extraKeywords]
+      [...extractAtsKeywords(jdText), ...extraKeywords.map((k) => cleanAtsTerm(k) || "")]
         .map((k) => k.trim())
         .filter(Boolean)
+        .filter((k) => !ATS_BOILERPLATE.test(k) && !ATS_STOP.has(k.toLowerCase()))
         .map((k) => [k.toLowerCase(), k] as const),
     ).values(),
   ).slice(0, 40);

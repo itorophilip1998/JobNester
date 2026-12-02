@@ -38,6 +38,7 @@ import {
   applyBoldTerms,
   extractAtsKeywords,
   scoreAtsFit,
+  weaveAtsKeywords,
 } from "@jobnester/core";
 import { seal, unseal } from "../../common/security.js";
 import { db, json } from "../../common/prisma.js";
@@ -1626,36 +1627,36 @@ export class AppService {
             ? [`Emphasized ATS keywords: ${emphasis.slice(0, 8).join(", ")}`]
             : [];
         }
-        const plainText = plainTextFromStructured(enriched);
-        const atsFit = scoreAtsFit(plainText, jdText, emphasis);
-        // Optional AI refinement of the score when configured.
-        try {
-          const aiFit = await aiRequest(
-            "/v1/jobs/fit",
-            {
-              cvText: plainText,
-              job: {
-                title: "",
-                description: jdText,
-                technologies: atsFit.keywords.slice(0, 30),
-              },
-              useAi: true,
-            },
-            z.object({
-              score: z.number(),
-              reasons: z.array(z.string()).optional(),
-              gaps: z.array(z.string()).optional(),
-              strengths: z.array(z.string()).optional(),
-              method: z.string().optional(),
-            }),
+        // Score against curated JD keywords only (not noisy Title-Case chrome).
+        const atsKeywordsClean = extractAtsKeywords(jdText);
+        emphasis = Array.from(
+          new Map(
+            [...emphasis, ...atsKeywordsClean]
+              .map((t) => String(t).trim())
+              .filter(Boolean)
+              .map((t) => [t.toLowerCase(), t] as const),
+          ).values(),
+        ).slice(0, 40);
+
+        let plainText = plainTextFromStructured(enriched);
+        let atsFit = scoreAtsFit(plainText, jdText, atsKeywordsClean);
+        // Weave remaining high-signal JD keywords into Skills so coverage
+        // reflects attached terms (target ≥90% keyword match).
+        if (atsFit.score < 90 && atsFit.missing.length) {
+          enriched = applyBoldTerms(
+            weaveAtsKeywords(enriched, atsFit.missing),
+            emphasis,
           );
-          if (typeof aiFit.score === "number") {
-            atsFit.score = Math.round(
-              Math.max(0, Math.min(100, Number(aiFit.score))),
-            );
-          }
-        } catch {
-          /* keyword score stands */
+          plainText = plainTextFromStructured(enriched);
+          atsFit = scoreAtsFit(plainText, jdText, atsKeywordsClean);
+          changed = [
+            ...changed,
+            `Attached ${Math.min(atsFit.matched.length, atsFit.keywords.length)} ATS keywords for JD coverage`,
+          ];
+          method =
+            method === "structure-preserved"
+              ? "keyword-weaved"
+              : `${method}+keyword-weaved`;
         }
         const draft = await db.studioDraft.create({
           data: {
