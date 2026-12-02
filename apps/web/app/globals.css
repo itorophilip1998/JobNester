@@ -5396,6 +5396,9 @@ tr:hover td {
   padding: 0 14px 14px;
 }
 .discover-chat-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   margin-left: auto;
   flex-shrink: 0;
 }

@@ -440,20 +440,29 @@ export function ResumeStudio({
                   }
                 }}
               />
-              <div className="discover-chat-search">
-                <button
-                  type="button"
-                  className={`discover-chat-mic${listening ? " hot" : ""}`}
-                  aria-label={listening ? "Stop voice" : "Voice input"}
-                  disabled={locked}
-                  onClick={toggleVoice}
-                >
-                  {listening ? <MicOff size={15} /> : <Mic size={15} />}
-                </button>
-                <Button disabled={locked || !resumeId} onClick={() => void generateResume()}>
-                  <Wand2 size={15} />
-                  Generate
-                </Button>
+              <div className="discover-chat-footer">
+                <div className="discover-chat-search">
+                  <button
+                    type="button"
+                    className={`discover-chat-mic${listening ? " hot" : ""}`}
+                    aria-label={listening ? "Stop voice" : "Voice input"}
+                    disabled={locked}
+                    onClick={toggleVoice}
+                  >
+                    {listening ? (
+                      <MicOff size={15} aria-hidden="true" />
+                    ) : (
+                      <Mic size={15} aria-hidden="true" />
+                    )}
+                  </button>
+                  <Button
+                    disabled={locked || !resumeId}
+                    onClick={() => void generateResume()}
+                  >
+                    <Wand2 size={15} aria-hidden="true" />
+                    Generate
+                  </Button>
+                </div>
               </div>
             </div>
           </section>
