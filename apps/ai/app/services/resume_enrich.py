@@ -9,16 +9,17 @@ from fastapi import HTTPException
 from app.services.llm import llm_json
 
 
-SYSTEM = """You are an expert resume editor. Tailor the provided resume to the job description.
+SYSTEM = """You are an expert ATS resume editor. Tailor the provided resume to the job description so keyword overlap is high and truthful.
 
 Hard rules:
 - Keep the same title, section order, headings, employers, job titles, dates, schools, and credentials.
-- Do NOT invent employers, titles, dates, degrees, certifications, or projects.
+- Do NOT invent employers, titles, dates, degrees, certifications, tools, or projects the source does not support.
 - Do NOT replace the resume with a short stub, summary-only doc, or placeholder text.
 - Keep roughly the same length and density; edit in place rather than rewriting from scratch.
-- Prefer concrete, quantified, truthful rewrites of existing bullets that mirror JD language.
-- Move JD-relevant skills earlier inside existing Skills lines when they already appear.
-- If boldTerms are provided, include those exact phrases only where already true or clearly supported by the source; mark those runs bold=true.
+- ATS focus: rewrite Professional Summary + Skills + relevant bullets to naturally include JD keywords/phrases that are already supported by the source experience (security, cloud, SSO/auth, compliance, full-stack, AWS services, production ownership, etc.).
+- Prefer the JD's wording when the candidate already did equivalent work (e.g. JWT/OAuth => SSO/OIDC language only if source supports auth integrations; AWS IAM/S3 => AWS operations).
+- Move JD-relevant skills earlier inside existing Skills lines when they already appear; add missing but truthful adjacent terms only when clearly supported.
+- If boldTerms/atsKeywords are provided, weave those exact phrases into summary/skills/bullets where truthful and mark those runs bold=true.
 - If a section has no useful change, keep its lines unchanged.
 - Return ONLY JSON with this shape:
   {"title": string, "sections":[{"id":string,"heading":string,"lines":[[{"text":string,"bold":boolean}]]}], "changed":[string], "method":"ai-enriched"}
@@ -162,16 +163,25 @@ def _extract_jd_keywords(jd: str, limit: int = 36) -> list[str]:
             found.append(t)
 
     for m in re.finditer(
-        r"\b(?:AWS|GCP|Azure|Kubernetes|Docker|Terraform|Python|TypeScript|"
-        r"JavaScript|Java|Go|Rust|Node\.?js|React|Next\.?js|NestJS|FastAPI|"
-        r"LangChain|LangGraph|OpenAI|Gemini|RAG|pgvector|PostgreSQL|MongoDB|"
-        r"Redis|Kafka|GraphQL|REST|CI\/CD|DevOps|MLOps|LLM|NLP|PyTorch|"
-        r"TensorFlow|Helm|Prometheus|Grafana|OAuth|JWT|RBAC)\b",
+        r"\b(?:Full-Stack|Senior Full-Stack Engineer|AWS|ECS|Lambda|IAM|GCP|Azure|"
+        r"Kubernetes|Docker|Terraform|Python|TypeScript|JavaScript|Java|Go|Rust|"
+        r"Node\.?js|React|Next\.?js|NestJS|FastAPI|LangChain|LangGraph|OpenAI|"
+        r"Gemini|RAG|pgvector|PostgreSQL|MongoDB|Redis|Kafka|GraphQL|REST|"
+        r"CI\/CD|DevOps|MLOps|LLM|NLP|PyTorch|TensorFlow|Helm|Prometheus|"
+        r"Grafana|OAuth|OIDC|SAML|SSO|Active Directory|JWT|RBAC|SOC\s?2|HIPAA|"
+        r"ISO\s?13485|DICOM|WebGL|three\.js|Unity WebGL|FDA)\b",
         text,
         flags=re.I,
     ):
         push(m.group(0))
-    for m in re.finditer(r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,3})\b", text):
+    for m in re.finditer(
+        r"\b((?:Senior|Staff|Principal|Lead)?\s*Full[-\s]?Stack Engineer|"
+        r"Software Engineer|Backend Engineer|Frontend Engineer)\b",
+        text,
+        flags=re.I,
+    ):
+        push(m.group(1))
+    for m in re.finditer(r"\b([A-Z][A-Za-z0-9+./#-]*(?:\s+[A-Z][A-Za-z0-9+./#-]*){0,3})\b", text):
         push(m.group(1))
     return found[:limit]
 

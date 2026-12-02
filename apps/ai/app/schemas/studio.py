@@ -32,3 +32,15 @@ class EnrichResponse(StructuredResume):
     method: str = "structure-preserved"
     boldTerms: list[str] = Field(default_factory=list)
     atsKeywords: list[str] = Field(default_factory=list)
+
+
+class EditChatRequest(AiCreds):
+    resume: StructuredResume
+    message: str = Field(min_length=2, max_length=4000)
+    jdText: str = Field(default="", max_length=50000)
+    useAi: bool = True
+
+
+class EditChatResponse(StructuredResume):
+    reply: str = Field(default="Updated the resume.")
+    method: str = "ai-edited"

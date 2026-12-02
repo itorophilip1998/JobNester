@@ -461,6 +461,19 @@ export default function Workspace({
           return { ok: true, ...(next as any).__lastScrape };
         if (action === "studio.enrich" || action === "studio.publish")
           return { ok: true, draft: (next as any).__lastStudioDraft };
+        if (action === "studio.updateDraft")
+          return {
+            ok: true,
+            draft: (next as any).__lastStudioDraft,
+            atsFit: (next as any).__lastStudioAtsFit,
+          };
+        if (action === "studio.editChat")
+          return {
+            ok: true,
+            draft: (next as any).__lastStudioDraft,
+            reply: (next as any).__lastStudioEditReply,
+            atsFit: (next as any).__lastStudioAtsFit,
+          };
         return { ok: true };
       }
       const r = await apiFetch(`${API}/api/actions/${action}`, {

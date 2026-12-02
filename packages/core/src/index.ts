@@ -491,40 +491,47 @@ export function extractAtsKeywords(jdText: string, limit = 36): string[] {
   if (text.length < 20) return [];
   const found: string[] = [];
   const push = (raw: string) => {
-    const t = raw.replace(/^[^A-Za-z0-9+#.]+|[^A-Za-z0-9+#.]+$/g, "").trim();
-    if (t.length < 2 || t.length > 48) return;
+    const t = raw
+      .replace(/^[^A-Za-z0-9+#.]+|[^A-Za-z0-9+#.]+$/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (t.length < 2 || t.length > 40) return;
     if (ATS_STOP.has(t.toLowerCase())) return;
+    if (
+      /^(apply|similar|responsibilities|qualifications|see|role|key|lead|own|integrate|about|position|overview|experience|developing|deploying)$/i.test(
+        t,
+      )
+    )
+      return;
+    if (/\b(experience|operations|integration|development)\b/i.test(t) && t.split(" ").length > 3)
+      return;
     if (!found.some((x) => x.toLowerCase() === t.toLowerCase())) found.push(t);
   };
 
   for (const m of text.matchAll(
-    /\b(?:AWS|GCP|Azure|Kubernetes|Docker|Terraform|Python|TypeScript|JavaScript|Java|Go|Rust|Node\.?js|React|Next\.?js|NestJS|FastAPI|LangChain|LangGraph|OpenAI|Gemini|RAG|pgvector|PostgreSQL|MongoDB|Redis|Kafka|GraphQL|REST|CI\/CD|DevOps|MLOps|LLM|NLP|PyTorch|TensorFlow|Helm|Prometheus|Grafana|OAuth|JWT|RBAC)\b/gi,
+    /\b(?:Full-Stack|Senior Full-Stack Engineer|AWS|ECS|Lambda|IAM|GCP|Azure|Kubernetes|Docker|Terraform|Python|TypeScript|JavaScript|Java|Go|Rust|Node\.?js|React|Next\.?js|NestJS|FastAPI|LangChain|LangGraph|OpenAI|Gemini|RAG|pgvector|PostgreSQL|MongoDB|Redis|Kafka|GraphQL|REST|CI\/CD|DevOps|MLOps|LLM|NLP|PyTorch|TensorFlow|Helm|Prometheus|Grafana|OAuth|OIDC|SAML|SSO|Active Directory|JWT|RBAC|SOC\s?2|HIPAA|ISO\s?13485|DICOM|WebGL|three\.js|Unity WebGL|FDA)\b/gi,
   ))
-    push(m[0]);
+    push(m[0].replace(/\s+/g, " "));
 
   for (const m of text.matchAll(
-    /\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,3})\b/g,
+    /\b((?:Senior|Staff|Principal|Lead)?\s*Full[-\s]?Stack Engineer|Software Engineer|Backend Engineer|Frontend Engineer)\b/gi,
+  ))
+    push(m[1]);
+
+  for (const m of text.matchAll(
+    /\b([A-Z][A-Za-z0-9+#.\/-]*(?:\s+[A-Z][A-Za-z0-9+#.\/-]*){0,3})\b/g,
   )) {
     if (
-      !/^(The|And|With|From|This|That|Your|Our|Job|Role|Team|Years|Experience)$/i.test(
+      !/^(The|And|With|From|This|That|Your|Our|Job|Role|Team|Years|Experience|About|Key|Position|Overview|Canada|Remote)$/i.test(
         m[1],
       )
     )
       push(m[1]);
   }
 
-  for (const m of text.matchAll(/[•\-]\s*([A-Za-z][A-Za-z0-9+.#\/ \-]{2,40})/g))
-    push(m[1].split(/[,:;]/)[0] || "");
+  for (const m of text.matchAll(/[•\-]\s*([A-Za-z][A-Za-z0-9+.#\/ \-]{2,50})/g))
+    push((m[1].split(/[,:;]/)[0] || "").trim());
 
-  const bag = text.toLowerCase();
-  for (const token of bag.split(/[^a-z0-9+#.]+/)) {
-    if (token.length >= 4 && token.length <= 24 && !ATS_STOP.has(token)) {
-      if (
-        /(?:js|sql|api|ops|cloud|data|ml|ai|agent|vector|embed)/.test(token)
-      )
-        push(token);
-    }
-  }
   return found.slice(0, limit);
 }
 

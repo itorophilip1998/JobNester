@@ -44,7 +44,10 @@ import { db, json } from "../../common/prisma.js";
 import { queue } from "../../common/queue.js";
 import { aiRequest, ownerAiConfigured } from "../../ai/ai-client.js";
 import { crawlBoards } from "./discovery-crawl.js";
-import { scrapeJobDescription } from "../../documents/jd-scrape.js";
+import {
+  looksLikeLinkedInTeaser,
+  scrapeJobDescription,
+} from "../../documents/jd-scrape.js";
 import {
   extractCvFromBuffer,
   isPlaceholderResumeText,
@@ -509,6 +512,14 @@ const schemas: Record<string, z.ZodType> = {
   }),
   "studio.publish": z.object({ draftId: id }),
   "studio.deleteDraft": z.object({ draftId: id }),
+  "studio.updateDraft": z.object({
+    draftId: id,
+    plainText: z.string().trim().min(40).max(200000),
+  }),
+  "studio.editChat": z.object({
+    draftId: id,
+    message: z.string().trim().min(2).max(4000),
+  }),
 };
 
 const resumeRun = z.object({
@@ -1548,9 +1559,12 @@ export class AppService {
           jdText = scraped.description;
           jdUrl = scraped.url;
         }
-        if (jdText.length < 40)
+        if (
+          jdText.length < 80 ||
+          (/linkedin\.com/i.test(jdUrl) && looksLikeLinkedInTeaser(jdText))
+        )
           throw new BadRequestException(
-            "Scrape a JD URL or paste the job description.",
+            "Paste the full job description text (LinkedIn links often only return a short teaser).",
           );
         const sourceStructured = mapLibraryItem(library).structured;
         let enriched: StructuredResume = sourceStructured;
@@ -1680,6 +1694,90 @@ export class AppService {
       case "studio.deleteDraft": {
         await db.studioDraft.deleteMany({ where: { id: d.draftId } });
         break;
+      }
+      case "studio.updateDraft": {
+        const draft = await db.studioDraft.findUnique({
+          where: { id: d.draftId },
+        });
+        if (!draft) throw new NotFoundException("Draft not found");
+        const structured = structuredFromPlainText(d.plainText);
+        const boldTerms = Array.isArray(draft.boldTerms)
+          ? draft.boldTerms.map(String)
+          : [];
+        const withBold = applyBoldTerms(structured, boldTerms);
+        const plainText = plainTextFromStructured(withBold);
+        const updated = await db.studioDraft.update({
+          where: { id: draft.id },
+          data: {
+            plainText,
+            structuredJson: json(withBold),
+          },
+        });
+        const mapped = mapStudioDraft(updated);
+        const atsFit = scoreAtsFit(
+          mapped.plainText,
+          draft.jdText || "",
+          boldTerms,
+        );
+        return { draft: mapped, atsFit };
+      }
+      case "studio.editChat": {
+        const draft = await db.studioDraft.findUnique({
+          where: { id: d.draftId },
+        });
+        if (!draft) throw new NotFoundException("Draft not found");
+        const source = mapStudioDraft(draft).structured;
+        const boldTerms = Array.isArray(draft.boldTerms)
+          ? draft.boldTerms.map(String)
+          : [];
+        let edited = source;
+        let reply = "Updated the resume.";
+        let method = "structure-preserved";
+        try {
+          const result = await aiRequest(
+            "/v1/resumes/edit-chat",
+            {
+              resume: source,
+              message: d.message,
+              jdText: draft.jdText || "",
+              useAi: true,
+            },
+            z.object({
+              title: z.string().optional(),
+              sections: z.array(z.any()),
+              reply: z.string().optional(),
+              method: z.string().optional(),
+            }),
+          );
+          const parsed = structuredResumeSchema.safeParse(result);
+          if (parsed.success) {
+            edited = applyBoldTerms(
+              parsed.data as StructuredResume,
+              boldTerms,
+            );
+            reply = String(result.reply || reply);
+            method = result.method || "ai-edited";
+          }
+        } catch {
+          reply =
+            "Could not apply an AI edit right now. Try again or switch to Manual edit.";
+          method = "error";
+        }
+        const plainText = plainTextFromStructured(edited);
+        const updated = await db.studioDraft.update({
+          where: { id: draft.id },
+          data: {
+            plainText,
+            structuredJson: json(edited),
+          },
+        });
+        const mapped = mapStudioDraft(updated);
+        const atsFit = scoreAtsFit(
+          mapped.plainText,
+          draft.jdText || "",
+          boldTerms,
+        );
+        return { draft: mapped, reply, method, atsFit };
       }
       case "scan": {
         if (!(o.profile as unknown as Profile).country)

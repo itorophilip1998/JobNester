@@ -5,8 +5,10 @@ import {
   Download,
   Eye,
   FileText,
+  MessageSquare,
   Mic,
   MicOff,
+  Pencil,
   Upload,
   Wand2,
 } from "lucide-react";
@@ -65,6 +67,67 @@ function extractBoldTerms(text: string) {
   return [...new Set(terms)].slice(0, 40);
 }
 
+function previewHtml(md: string) {
+  const lines = md.split("\n");
+  let headerDone = false;
+  let subtitleDone = false;
+  return lines
+    .map((line) => {
+      const trimmed = line.trim();
+      const escaped = line
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+      const withBold = escaped.replace(
+        /\*\*([^*]+)\*\*/g,
+        '<mark class="ats-kw">$1</mark>',
+      );
+      if (!trimmed) return `<div class="studio-preview-gap"></div>`;
+      if (/^(\u2022|-|\*|·)\s+/.test(trimmed)) {
+        headerDone = true;
+        return `<div class="studio-preview-bullet">${withBold.replace(
+          /^(\u2022|-|\*|·)\s+/,
+          "",
+        )}</div>`;
+      }
+      if (
+        /^(?:(?:professional |career )?(?:summary|experience)|work experience|(?:technical |core )?(?:skills|expertise)|(?:selected )?projects|education(?:\s*&\s*professional development)?|professional development|certifications)$/i.test(
+          trimmed,
+        )
+      ) {
+        headerDone = true;
+        return `<h3 class="studio-preview-h">${withBold.toUpperCase()}</h3>`;
+      }
+      const dateSplit = trimmed.match(
+        /\|\s*((?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+)?(?:19|20)\d{2}\s*[–\-—to]+.+|(?:19|20)\d{2}(?:\s*[–\-—].*)?)\s*$/i,
+      );
+      if (dateSplit && trimmed.length < 180) {
+        headerDone = true;
+        const left = withBold
+          .replace(
+            /\|\s*((?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+)?(?:19|20)\d{2}\s*[–\-—to]+.+|(?:19|20)\d{2}(?:\s*[–\-—].*)?)\s*$/i,
+            "",
+          )
+          .replace(/\s*\|\s*$/, "");
+        return `<div class="studio-preview-role"><strong>${left}</strong><span>${dateSplit[1]}</span></div>`;
+      }
+      if (!headerDone) {
+        if (
+          /@|linkedin\.com|github\.com|\+\d/i.test(trimmed) &&
+          trimmed.length < 200
+        )
+          return `<p class="studio-preview-contact">${withBold}</p>`;
+        if (!subtitleDone && trimmed.length < 140) {
+          subtitleDone = true;
+          return `<p class="studio-preview-subtitle">${withBold.toUpperCase()}</p>`;
+        }
+        return `<h2 class="studio-preview-name">${withBold.toUpperCase()}</h2>`;
+      }
+      return `<p class="studio-preview-p">${withBold || "&nbsp;"}</p>`;
+    })
+    .join("");
+}
+
 export function ResumeStudio({
   s,
   busy,
@@ -88,14 +151,74 @@ export function ResumeStudio({
   const [uploading, setUploading] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewPdfUrl, setPreviewPdfUrl] = useState<string | null>(null);
+  const [previewHtmlDoc, setPreviewHtmlDoc] = useState<string | null>(null);
   const [showResults, setShowResults] = useState(false);
   const [error, setError] = useState("");
   const [loadStep, setLoadStep] = useState(0);
   const [loadLabel, setLoadLabel] = useState("Preparing resume…");
   const [activeDraft, setActiveDraft] = useState<StudioDraft | null>(null);
   const [atsFit, setAtsFit] = useState<AtsFit | null>(null);
+  const [editMode, setEditMode] = useState<"choose" | "manual" | "chat" | null>(
+    null,
+  );
+  const [manualText, setManualText] = useState("");
+  const [editSaving, setEditSaving] = useState(false);
+  const [chatInput, setChatInput] = useState("");
+  const [chatBusy, setChatBusy] = useState(false);
+  const [chatLog, setChatLog] = useState<
+    { role: "user" | "assistant"; text: string }[]
+  >([]);
+  const [previewNonce, setPreviewNonce] = useState(0);
   const recognitionRef = useRef<SpeechRec | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const previewUrlRef = useRef<string | null>(null);
+  const chatEndRef = useRef<HTMLDivElement>(null);
+
+  function applyAtsFit(fit: any) {
+    if (fit && typeof fit.score === "number") {
+      setAtsFit({
+        score: Math.round(fit.score),
+        matched: fit.matched || [],
+        missing: fit.missing || [],
+        keywords: fit.keywords || [],
+      });
+    }
+  }
+
+  function openEditChooser() {
+    if (!activeDraft) return;
+    setEditMode("choose");
+    setManualText(activeDraft.plainText || "");
+    setChatInput("");
+    setChatLog([]);
+    setError("");
+  }
+
+  function startManualEdit() {
+    if (!activeDraft) return;
+    setManualText(activeDraft.plainText || "");
+    setEditMode("manual");
+  }
+
+  function startChatEdit() {
+    setChatInput("");
+    setChatLog([
+      {
+        role: "assistant",
+        text: "Tell me what to change — shorten bullets, emphasize keywords, rewrite the summary, tweak tone, etc.",
+      },
+    ]);
+    setEditMode("chat");
+  }
+
+  function closeEdit() {
+    setEditMode(null);
+    setChatInput("");
+    setEditSaving(false);
+    setChatBusy(false);
+  }
 
   useEffect(() => {
     if (!resumeId && defaultId) setResumeId(defaultId);
@@ -116,6 +239,10 @@ export function ResumeStudio({
       } catch {
         /* ignore */
       }
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+        previewUrlRef.current = null;
+      }
     };
   }, []);
 
@@ -129,6 +256,76 @@ export function ResumeStudio({
   const previewText = activeDraft
     ? markdownFromStructured(activeDraft.structured)
     : "";
+
+  useEffect(() => {
+    if (!hasResult || !activeDraft) {
+      setPreviewPdfUrl(null);
+      setPreviewHtmlDoc(null);
+      setPreviewLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setPreviewLoading(true);
+    setPreviewPdfUrl(null);
+    setPreviewHtmlDoc(null);
+
+    void (async () => {
+      try {
+        if (DEMO) {
+          if (cancelled) return;
+          setPreviewHtmlDoc(
+            `<!doctype html><html><head><meta charset="utf-8"/><style>
+              body{margin:0;padding:28px 32px;font:12.5px/1.45 Helvetica,Arial,sans-serif;color:#0f172a;background:#fff}
+            </style></head><body>${previewHtml(previewText)}</body></html>`,
+          );
+          return;
+        }
+
+        const [htmlRes, pdfRes] = await Promise.all([
+          apiFetch(
+            `${API}/api/studio/drafts/${encodeURIComponent(activeDraft.id)}/preview`,
+          ),
+          apiFetch(
+            `${API}/api/studio/drafts/${encodeURIComponent(activeDraft.id)}/download?format=pdf`,
+          ),
+        ]);
+
+        if (cancelled) return;
+
+        if (htmlRes.ok) {
+          setPreviewHtmlDoc(await htmlRes.text());
+        }
+
+        if (pdfRes.ok) {
+          const blob = await pdfRes.blob();
+          if (cancelled) return;
+          if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
+          const url = URL.createObjectURL(blob);
+          previewUrlRef.current = url;
+          setPreviewPdfUrl(url);
+        }
+      } catch {
+        if (!cancelled) {
+          setPreviewHtmlDoc(
+            `<!doctype html><html><body style="font:14px sans-serif;padding:24px">Could not load preview.</body></html>`,
+          );
+        }
+      } finally {
+        if (!cancelled) setPreviewLoading(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [hasResult, activeDraft?.id, activeDraft?.updatedAt, previewNonce]);
+
+  useEffect(() => {
+    if (editMode !== "chat") return;
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [editMode, chatLog.length]);
+
   const thinResume =
     !!selected &&
     (selected.plainText.trim().length < 80 ||
@@ -207,25 +404,35 @@ export function ResumeStudio({
         setLoadLabel("Fetching job description…");
         try {
           const scraped = await act("studio.jd.scrape", { url: jdUrl });
-          if (scraped?.description) {
-            jdUrl = scraped.url || jdUrl;
-            jdText = scraped.description;
-            if (notes) jdText = `${scraped.description}\n\nNotes:\n${notes}`;
-          } else if (!notes) {
-            throw Error("Couldn’t read that link. Paste the JD text instead.");
-          } else {
-            jdUrl = "";
+          const scrapedText = String(scraped?.description || "").trim();
+          jdUrl = scraped?.url || jdUrl;
+          // Prefer a pasted full JD over a short LinkedIn teaser.
+          if (notes.length >= 180 && notes.length >= scrapedText.length * 0.5) {
             jdText = notes;
+          } else if (scrapedText.length >= 300) {
+            jdText = notes
+              ? `${scrapedText}\n\nNotes:\n${notes}`
+              : scrapedText;
+          } else if (notes.length >= 80) {
+            jdText = notes;
+          } else {
+            throw Error(
+              "LinkedIn only shared a short teaser. Paste the full “About the job” text with the link, then Generate.",
+            );
           }
         } catch (e) {
-          if (!notes) throw e;
-          jdUrl = "";
-          jdText = notes;
+          if (notes.length >= 80) {
+            jdText = notes;
+          } else {
+            throw e;
+          }
         }
       }
 
-      if (!jdText.trim()) {
-        throw Error("Paste a JD link or describe the role in more detail.");
+      if (jdText.trim().length < 80) {
+        throw Error(
+          "Paste the full job description (not just the LinkedIn link) so we can make the resume ATS-rich.",
+        );
       }
 
       setLoadLabel(LOADING_STEPS[1]);
@@ -244,20 +451,15 @@ export function ResumeStudio({
 
       if (!result?.draft) throw Error("Generation didn’t return a draft.");
       const draft = result.draft as StudioDraft;
-      if (result.atsFit && typeof result.atsFit.score === "number") {
-        setAtsFit({
-          score: Math.round(result.atsFit.score),
-          matched: result.atsFit.matched || [],
-          missing: result.atsFit.missing || [],
-          keywords: result.atsFit.keywords || [],
-        });
-      } else {
-        setAtsFit(null);
-      }
+      if (result.atsFit) applyAtsFit(result.atsFit);
+      else setAtsFit(null);
       setLoadStep(LOADING_STEPS.length - 1);
       setLoadLabel(LOADING_STEPS[LOADING_STEPS.length - 1]);
       setActiveDraft(draft);
+      setEditMode(null);
+      setChatLog([]);
       setShowResults(true);
+      setPreviewNonce((n) => n + 1);
     } catch (e) {
       setError((e as Error).message);
       setShowResults(false);
@@ -296,39 +498,123 @@ export function ResumeStudio({
   function resetToCompose() {
     setShowResults(false);
     setPreviewOpen(false);
+    setPreviewLoading(false);
+    setPreviewHtmlDoc(null);
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+      previewUrlRef.current = null;
+    }
+    setPreviewPdfUrl(null);
     setActiveDraft(null);
     setAtsFit(null);
+    setEditMode(null);
+    setManualText("");
+    setChatInput("");
+    setChatLog([]);
     setInput("");
     setError("");
   }
 
-  function previewHtml(md: string) {
-    return md
-      .split("\n")
-      .map((line) => {
-        const escaped = line
-          .replace(/&/g, "&amp;")
-          .replace(/</g, "&lt;")
-          .replace(/>/g, "&gt;");
-        const withBold = escaped.replace(
-          /\*\*([^*]+)\*\*/g,
-          '<mark class="ats-kw">$1</mark>',
-        );
-        if (/^(\u2022|-|\*|·)\s+/.test(line.trim()))
-          return `<div class="studio-preview-bullet">${withBold.replace(
-            /^(\u2022|-|\*|·)\s+/,
-            "",
-          )}</div>`;
-        if (
-          /^(SUMMARY|PROFESSIONAL SUMMARY|SKILLS|TECHNICAL EXPERTISE|TECHNICAL SKILLS|EXPERIENCE|PROFESSIONAL EXPERIENCE|EDUCATION|PROJECTS|CERTIFICATIONS)$/i.test(
-            line.trim(),
-          )
-        )
-          return `<h3 class="studio-preview-h">${withBold}</h3>`;
-        if (!line.trim()) return `<div class="studio-preview-gap"></div>`;
-        return `<p class="studio-preview-p">${withBold || "&nbsp;"}</p>`;
-      })
-      .join("");
+  async function saveManualEdit() {
+    if (!activeDraft) return;
+    const plainText = manualText.trim();
+    if (plainText.length < 40) {
+      setError("Resume text is too short to save.");
+      return;
+    }
+    setEditSaving(true);
+    setError("");
+    try {
+      const result = await act("studio.updateDraft", {
+        draftId: activeDraft.id,
+        plainText,
+      });
+      if (!result?.draft) throw Error("Could not save edits.");
+      setActiveDraft(result.draft as StudioDraft);
+      applyAtsFit(result.atsFit);
+      setPreviewNonce((n) => n + 1);
+      closeEdit();
+      notify("Resume updated.");
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setEditSaving(false);
+    }
+  }
+
+  async function sendChatEdit() {
+    if (!activeDraft) return;
+    const message = chatInput.trim();
+    if (message.length < 2) {
+      setError("Enter an edit instruction.");
+      return;
+    }
+    setChatBusy(true);
+    setError("");
+    setChatLog((log) => [...log, { role: "user", text: message }]);
+    setChatInput("");
+    try {
+      const result = await act("studio.editChat", {
+        draftId: activeDraft.id,
+        message,
+      });
+      if (!result?.draft) throw Error("Could not apply that edit.");
+      setActiveDraft(result.draft as StudioDraft);
+      applyAtsFit(result.atsFit);
+      setPreviewNonce((n) => n + 1);
+      setChatLog((log) => [
+        ...log,
+        {
+          role: "assistant",
+          text: String(result.reply || "Updated the resume."),
+        },
+      ]);
+      notify("Resume updated.");
+    } catch (e) {
+      const msg = (e as Error).message;
+      setError(msg);
+      setChatLog((log) => [
+        ...log,
+        {
+          role: "assistant",
+          text: msg || "Could not apply that edit. Try again or use Manual.",
+        },
+      ]);
+    } finally {
+      setChatBusy(false);
+    }
+  }
+
+  function renderLivePreview(expanded = false) {
+    if (previewLoading && !previewPdfUrl && !previewHtmlDoc) {
+      return (
+        <div className="studio-live-preview-empty" role="status">
+          Rendering real resume preview…
+        </div>
+      );
+    }
+    if (previewPdfUrl) {
+      return (
+        <iframe
+          className={`studio-live-preview-frame${expanded ? " expanded" : ""}`}
+          title="Resume PDF preview"
+          src={`${previewPdfUrl}#toolbar=0&navpanes=0&scrollbar=1`}
+        />
+      );
+    }
+    if (previewHtmlDoc) {
+      return (
+        <iframe
+          className={`studio-live-preview-frame${expanded ? " expanded" : ""}`}
+          title="Resume preview"
+          srcDoc={previewHtmlDoc}
+          sandbox="allow-same-origin"
+        />
+      );
+    }
+    return (
+      <div className="studio-live-preview-empty">Preview unavailable.</div>
+    );
   }
 
   function toggleVoice() {
@@ -480,7 +766,7 @@ export function ResumeStudio({
                 rows={8}
                 value={input}
                 disabled={locked}
-                placeholder="Paste a JD link or describe the role — seniority, stack, must-haves, what to emphasize…"
+                placeholder="Paste the LinkedIn job link AND the full “About the job” text (LinkedIn often hides the body behind a teaser)…"
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey) {
@@ -529,11 +815,23 @@ export function ResumeStudio({
       {hasResult && activeDraft && (
         <section className="panel discover-results studio-results">
           <div className="panel-header">
-            <h2>Enriched resume</h2>
+            <div>
+              <h2>Enriched resume</h2>
+              <p>Live preview matches the downloadable PDF.</p>
+            </div>
             <div className="discover-results-actions">
+              <Button
+                small
+                secondary
+                disabled={editSaving || chatBusy}
+                onClick={openEditChooser}
+              >
+                <Pencil size={14} aria-hidden="true" />
+                Re-edit
+              </Button>
               <Button small secondary onClick={() => setPreviewOpen(true)}>
                 <Eye size={14} aria-hidden="true" />
-                Preview
+                Expand
               </Button>
               <Button
                 small
@@ -541,13 +839,140 @@ export function ResumeStudio({
                 onClick={() => void downloadResume(activeDraft)}
               >
                 <Download size={14} aria-hidden="true" />
-                {downloading ? "Downloading…" : "Download"}
+                {downloading ? "Downloading…" : "Download PDF"}
               </Button>
               <Button small secondary onClick={resetToCompose}>
                 New resume
               </Button>
             </div>
           </div>
+
+          {editMode === "choose" && (
+            <div className="studio-edit-choice">
+              <p>How do you want to re-edit this resume?</p>
+              <div className="studio-edit-choice-actions">
+                <Button small onClick={startManualEdit}>
+                  <Pencil size={14} aria-hidden="true" />
+                  Manual edit
+                </Button>
+                <Button small secondary onClick={startChatEdit}>
+                  <MessageSquare size={14} aria-hidden="true" />
+                  Chatbot edit
+                </Button>
+                <Button small secondary onClick={closeEdit}>
+                  Cancel
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {editMode === "manual" && (
+            <div className="studio-edit-panel">
+              <div className="studio-edit-panel-header">
+                <div>
+                  <h3>Manual edit</h3>
+                  <p>Edit the resume text, then save to refresh the preview.</p>
+                </div>
+                <Button small secondary disabled={editSaving} onClick={closeEdit}>
+                  Close
+                </Button>
+              </div>
+              <textarea
+                className="studio-edit-textarea"
+                value={manualText}
+                onChange={(e) => setManualText(e.target.value)}
+                disabled={editSaving}
+                spellCheck
+              />
+              <div className="studio-edit-actions">
+                <Button
+                  small
+                  secondary
+                  disabled={editSaving}
+                  onClick={() => {
+                    setManualText(activeDraft.plainText || "");
+                  }}
+                >
+                  Reset
+                </Button>
+                <Button
+                  small
+                  disabled={editSaving || manualText.trim().length < 40}
+                  onClick={() => void saveManualEdit()}
+                >
+                  {editSaving ? "Saving…" : "Save changes"}
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {editMode === "chat" && (
+            <div className="studio-edit-panel">
+              <div className="studio-edit-panel-header">
+                <div>
+                  <h3>Chatbot edit</h3>
+                  <p>
+                    Describe changes in plain language. Each reply updates the
+                    live preview.
+                  </p>
+                </div>
+                <div className="studio-edit-choice-actions">
+                  <Button
+                    small
+                    secondary
+                    disabled={chatBusy}
+                    onClick={startManualEdit}
+                  >
+                    Switch to manual
+                  </Button>
+                  <Button small secondary disabled={chatBusy} onClick={closeEdit}>
+                    Done
+                  </Button>
+                </div>
+              </div>
+              <div className="studio-edit-chat-log" aria-live="polite">
+                {chatLog.map((m, i) => (
+                  <div
+                    key={`${m.role}-${i}`}
+                    className={`studio-edit-chat-bubble ${m.role}`}
+                  >
+                    {m.text}
+                  </div>
+                ))}
+                <div ref={chatEndRef} />
+              </div>
+              <div className="studio-edit-chat-compose">
+                <textarea
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                  placeholder="e.g. Make the summary stronger for React + TypeScript, and bold ‘system design’."
+                  disabled={chatBusy}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                      e.preventDefault();
+                      void sendChatEdit();
+                    }
+                  }}
+                />
+                <div className="studio-edit-actions">
+                  <Button
+                    small
+                    disabled={chatBusy || chatInput.trim().length < 2}
+                    onClick={() => void sendChatEdit()}
+                  >
+                    <MessageSquare size={14} aria-hidden="true" />
+                    {chatBusy ? "Editing…" : "Apply edit"}
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {error && hasResult && (
+            <p className="error-text discover-error" style={{ margin: "0 18px" }}>
+              {error}
+            </p>
+          )}
 
           {atsFit && (
             <div className="studio-ats-panel">
@@ -588,18 +1013,23 @@ export function ResumeStudio({
             </div>
           )}
 
+          <div className="studio-live-preview">
+            <div className="studio-live-preview-chrome">
+              <span>Resume preview</span>
+              <span>{previewPdfUrl ? "PDF" : previewHtmlDoc ? "Document" : "…"}</span>
+            </div>
+            <div className="studio-live-preview-stage">{renderLivePreview()}</div>
+          </div>
+
           {previewOpen && (
             <Modal
               title="Resume preview"
               wide
               onClose={() => setPreviewOpen(false)}
             >
-              <div
-                className="studio-preview-doc"
-                dangerouslySetInnerHTML={{
-                  __html: previewHtml(previewText),
-                }}
-              />
+              <div className="studio-live-preview-modal">
+                {renderLivePreview(true)}
+              </div>
             </Modal>
           )}
         </section>

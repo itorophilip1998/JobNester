@@ -482,14 +482,18 @@ test("PDF resume layout removes imported page labels and preserves list numberin
   );
   const blocks = resumeLayout(applyBoldTerms(doc, ["Node.js"]));
   assert.deepEqual(blocks.map((block) => [block.kind, runText(block.runs)]), [
-    ["title", "Ada Lovelace"],
-    ["subtitle", "Engineering Lead"],
+    ["title", "ADA LOVELACE"],
+    ["subtitle", "ENGINEERING LEAD"],
     ["heading", "PROFESSIONAL EXPERIENCE"],
-    ["role", "Engineer | Jan 2024 - Present"],
+    ["role", "Engineer"],
     ["employer", "Example Company | Remote"],
     ["list", "Built a Node.js API"],
     ["list", "Reduced latency with caching."],
   ]);
+  assert.equal(
+    blocks.find((block) => block.kind === "role")?.right,
+    "Jan 2024 - Present",
+  );
   assert.deepEqual(blocks.slice(-2).map((block) => block.marker), ["1.", "2)"]);
   assert.ok(blocks[5].runs.some((run) => run.bold && run.text === "Node.js"));
 });

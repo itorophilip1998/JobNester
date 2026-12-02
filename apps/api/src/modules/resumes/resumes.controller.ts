@@ -17,7 +17,10 @@ import {
   isPlaceholderResumeText,
 } from "../../documents/portfolio-import.js";
 import { documentResponse } from "../../documents/document-response.js";
-import { structuredDocumentResponse } from "../../documents/structured-document.js";
+import {
+  structuredDocumentHtml,
+  structuredDocumentResponse,
+} from "../../documents/structured-document.js";
 import { uploadAsset } from "../assets/assets.js";
 import {
   applyBoldTerms,
@@ -89,21 +92,37 @@ export class ResumesController {
     );
   }
 
-  @Get("studio/drafts/:id/download")
-  async downloadDraft(
-    @Param("id") id: string,
-    @Req() req: Request,
-    @Res() res: Response,
-  ) {
+  private async studioDraftDoc(id: string) {
     const draft = await db.studioDraft.findUniqueOrThrow({ where: { id } });
     const structured = (draft.structuredJson ||
       structuredFromPlainText(draft.plainText)) as StructuredResume;
     const boldTerms = Array.isArray(draft.boldTerms)
       ? draft.boldTerms.map(String)
       : [];
+    return {
+      draft,
+      doc: applyBoldTerms(structured, boldTerms),
+    };
+  }
+
+  @Get("studio/drafts/:id/preview")
+  async previewDraft(@Param("id") id: string, @Res() res: Response) {
+    const { draft, doc } = await this.studioDraftDoc(id);
+    const html = structuredDocumentHtml(draft.name, doc);
+    res.setHeader("Cache-Control", "private, no-store");
+    res.type("text/html; charset=utf-8").send(html);
+  }
+
+  @Get("studio/drafts/:id/download")
+  async downloadDraft(
+    @Param("id") id: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const { draft, doc } = await this.studioDraftDoc(id);
     await structuredDocumentResponse(
       res,
-      applyBoldTerms(structured, boldTerms),
+      doc,
       String(req.query.format || "pdf"),
       draft.name,
     );

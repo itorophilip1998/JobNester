@@ -9,6 +9,7 @@ import {
   structuredFromPlainText,
   plainTextFromStructured,
   applyBoldTerms,
+  scoreAtsFit,
 } from "@jobnester/core";
 
 function demoAction(s: AppState, action: string, d: any): AppState {
@@ -521,6 +522,48 @@ function demoAction(s: AppState, action: string, d: any): AppState {
   }
   if (action === "studio.deleteDraft") {
     n.studioDrafts = (n.studioDrafts || []).filter((x) => x.id !== d.draftId);
+  }
+  if (action === "studio.updateDraft") {
+    const draft = (n.studioDrafts || []).find((x) => x.id === d.draftId);
+    if (!draft) throw Error("Draft not found");
+    const structured = applyBoldTerms(
+      structuredFromPlainText(d.plainText),
+      draft.boldTerms || [],
+    );
+    draft.structured = structured;
+    draft.plainText = plainTextFromStructured(structured);
+    draft.updatedAt = now;
+    (n as any).__lastStudioDraft = draft;
+    (n as any).__lastStudioAtsFit = scoreAtsFit(
+      draft.plainText,
+      draft.jdText || "",
+      draft.boldTerms || [],
+    );
+  }
+  if (action === "studio.editChat") {
+    const draft = (n.studioDrafts || []).find((x) => x.id === d.draftId);
+    if (!draft) throw Error("Draft not found");
+    const note = String(d.message || "").trim();
+    const sections = [...(draft.structured?.sections || [])];
+    if (sections[0]) {
+      sections[0] = {
+        ...sections[0],
+        lines: [
+          ...(sections[0].lines || []),
+          [{ text: `Edit: ${note.slice(0, 240)}`, bold: false }],
+        ],
+      };
+    }
+    draft.structured = { ...draft.structured, sections };
+    draft.plainText = plainTextFromStructured(draft.structured);
+    draft.updatedAt = now;
+    (n as any).__lastStudioDraft = draft;
+    (n as any).__lastStudioEditReply = `Applied: ${note.slice(0, 120)}`;
+    (n as any).__lastStudioAtsFit = scoreAtsFit(
+      draft.plainText,
+      draft.jdText || "",
+      draft.boldTerms || [],
+    );
   }
   if (action === "scan")
     throw Error(
