@@ -599,21 +599,29 @@ async function generateStudioBatchDraft(
     attempt,
     ownerAiConfigured,
   );
+  const jdText = `${job.title}\n${job.company}\n\n${job.description}`.slice(
+    0,
+    50000,
+  );
   const suggested = useAi
     ? await aiRequest(
         "/v1/resumes/enrich",
         {
           resume: source,
-          jdText: `${job.title}\n${job.company}\n\n${job.description}`.slice(
-            0,
-            50000,
-          ),
-          sourceGrounded: true,
+          jdText,
+          boldTerms: [job.title].filter(Boolean),
+          useAi: true,
+          sourceGrounded: false,
         },
         structuredResumeSchema,
-      )
+      ).catch(() => undefined)
     : undefined;
-  const tailored = tailorStudioResumeForJob(source, job, suggested);
+  // Deterministic title/role alignment + keyword weave (≥90% ATS coverage).
+  const tailored = tailorStudioResumeForJob(
+    suggested || source,
+    job,
+    suggested,
+  );
   await db.$transaction(async (tx) => {
     const complete = await tx.studioBatchItem.updateMany({
       where: { id: itemId, revision, status: "running" },

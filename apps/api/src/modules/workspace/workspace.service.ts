@@ -8,6 +8,7 @@ import { z } from "zod";
 import {
   emptyState,
   DISCOVER_STUDIO_BATCH_LIMIT,
+  clampDailyTarget,
   canConfirmProfile,
   matchAll,
   canonicalUrl,
@@ -41,6 +42,7 @@ import {
   extractAtsKeywords,
   scoreAtsFit,
   weaveAtsKeywords,
+  tailorStudioResumeForJob,
 } from "@jobnester/core";
 import { seal, unseal } from "../../common/security.js";
 import { db, json } from "../../common/prisma.js";
@@ -564,7 +566,7 @@ const schemas: Record<string, z.ZodType> = {
     email: z.union([z.literal(""), z.email()]),
   }),
   "settings.save": z.object({
-    dailyTarget: z.number().int().min(10).max(500),
+    dailyTarget: z.number().int().min(1).max(DISCOVER_STUDIO_BATCH_LIMIT),
     scanTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
     scanEnabled: z.boolean(),
     aiBudget: z.number().min(0).max(1000),
@@ -1480,6 +1482,7 @@ export class AppService {
         const settings = {
           ...prev,
           ...d,
+          dailyTarget: clampDailyTarget(d.dailyTarget ?? prev.dailyTarget),
           aiProvider: isAiProvider(provider) ? provider : "gemini",
           aiModel: model,
           geminiModel:
@@ -1806,7 +1809,7 @@ export class AppService {
             "This resume has no readable text yet. Re-upload the PDF/DOCX/TXT in Resume Studio, then generate again.",
           );
         }
-        let jdText = (d.jdText || "").trim();
+        let jdText: string = (d.jdText || "").trim();
         let jdUrl = d.jdUrl || "";
         if (!jdText && jdUrl) {
           const scraped = await scrapeJobDescription(jdUrl);
@@ -1910,6 +1913,46 @@ export class AppService {
             method === "structure-preserved"
               ? "keyword-weaved"
               : `${method}+keyword-weaved`;
+        }
+        // Align header + recent experience titles to the JD role (same as batch).
+        const jdTitle =
+          emphasis.find((t) =>
+            /\b(engineer|developer|architect|manager|designer|scientist|analyst)\b/i.test(
+              t,
+            ),
+          ) ||
+          jdText
+            .split(/\n/)
+            .map((l) => l.trim())
+            .find(
+              (l) =>
+                l.length > 3 &&
+                l.length < 120 &&
+                /\b(engineer|developer|architect|manager|designer|scientist|analyst)\b/i.test(
+                  l,
+                ) &&
+                !/responsibilities|requirements|qualifications/i.test(l),
+            ) ||
+          "";
+        if (jdTitle) {
+          const tailored = tailorStudioResumeForJob(
+            enriched,
+            { title: jdTitle, description: jdText },
+            enriched,
+          );
+          enriched = tailored.structured;
+          plainText = tailored.plainText;
+          atsFit = tailored.atsFit;
+          emphasis = Array.from(
+            new Map(
+              [...emphasis, ...tailored.boldTerms]
+                .map((t) => String(t).trim())
+                .filter(Boolean)
+                .map((t) => [t.toLowerCase(), t] as const),
+            ).values(),
+          ).slice(0, 40);
+          changed = [...changed, `Aligned title to ${jdTitle}`];
+          method = `${method}+title-aligned`;
         }
         const draft = await db.studioDraft.create({
           data: {
@@ -2127,16 +2170,20 @@ export class AppService {
         );
         const profile = o.profile as unknown as Profile;
         const modes = o.modes as unknown as CareerMode[];
+        const batchLimit = clampDailyTarget(settings.dailyTarget);
         const result = await crawlBoards({
           sources,
           profile,
           modes,
           title,
           workplace,
+          prompt: d.prompt || "",
+          keywords: intent.keywords || [],
           postedWithin: (d.postedWithin || "7d") as PostedWithin,
           modeId: d.modeId || modes[0]?.id || "fullstack",
           existingUrls,
           existingSourceKeys,
+          resultLimit: batchLimit,
         });
         const savedJobs = await db.job.findMany({
           where: { url: { in: result.jobs.map((job) => canonicalUrl(job.url)) } },
@@ -2217,6 +2264,31 @@ export class AppService {
       case "studio.batch.start": {
         const existing = await getStudioBatch(d.requestId);
         if (existing) return { batch: existing };
+        const settings = o.settings as unknown as Settings;
+        const batchLimit = clampDailyTarget(settings.dailyTarget);
+        if (d.jobs.length > batchLimit) {
+          throw new BadRequestException(
+            `Generate at most ${batchLimit} resumes at a time (Settings → Max jobs per batch).`,
+          );
+        }
+        // Require each posting to already be saved into Applications.
+        const urls = d.jobs.map((j: { url: string }) => canonicalUrl(j.url));
+        const saved = await db.job.findMany({
+          where: { url: { in: urls } },
+          select: {
+            url: true,
+            application: { select: { id: true } },
+          },
+        });
+        const savedUrls = new Set(
+          saved.filter((j) => j.application).map((j) => j.url),
+        );
+        const unsaved = urls.filter((u: string) => !savedUrls.has(u));
+        if (unsaved.length) {
+          throw new BadRequestException(
+            "Save selected jobs to Applications first, then generate resumes.",
+          );
+        }
         const library = await this.hydrateLibraryResume(
           d.libraryResumeId,
           o.portfolioDraft as unknown as Portfolio,
@@ -2225,6 +2297,7 @@ export class AppService {
           throw new BadRequestException("Choose a Resume Studio library resume with readable text.");
         return { batch: await startStudioBatch({
           ...d,
+          jobs: d.jobs.slice(0, batchLimit),
           source: mapLibraryItem(library).structured,
           profile: o.profile as unknown as Profile,
           modes: o.modes as unknown as CareerMode[],
@@ -2294,7 +2367,7 @@ export class AppService {
         const workplace = (intent.workplace || d.workplace) as WorkplaceType;
         const nextSettings: Settings = {
           ...settings,
-          dailyTarget: 10,
+          dailyTarget: clampDailyTarget(settings.dailyTarget),
           discoveryTitle: title,
           discoveryWorkplace: workplace,
           discoveryPrompt: d.prompt || "",

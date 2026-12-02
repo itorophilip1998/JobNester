@@ -89,7 +89,10 @@ import {
 } from "@jobnester/core";
 import { demoState } from "../demo";
 import { demoAction } from "./demoActions";
-import { ApplicationForm } from "../features/applications/ApplicationForm";
+import {
+  ApplicationForm,
+  ApplicationsPanel,
+} from "../features/applications/ApplicationsPanel";
 import { ResumeStudio } from "../features/resumes/ResumeStudio";
 const API = process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "";
 const DEMO = !API;
@@ -314,7 +317,6 @@ export default function Workspace({
   const [salaryMin, setSalaryMin] = useState(0);
   const [employment, setEmployment] = useState("All types");
   const [showFilters, setShowFilters] = useState(false);
-  const [tab, setTab] = useState("Board");
   const notify = useCallback((text: string) => {
     setToast(text);
   }, []);
@@ -926,168 +928,14 @@ export default function Workspace({
             />
           )}
           {page === "Applications" && (
-            <>
-              <PageTitle
-                eyebrow="EVERY STEP, IN ONE PLACE"
-                title="From first click to offer."
-                description="Your applications, conversations, and next steps — all connected."
-                action={
-                  <Button secondary onClick={() => go("Discover Jobs")}>
-                    <Plus size={15} />
-                    Find a job
-                  </Button>
-                }
-              />
-              <div className="toolbar">
-                <div className="search-input">
-                  <Search size={16} />
-                  <input
-                    placeholder="Search your applications…"
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                    aria-label="Search applications"
-                  />
-                </div>
-                <div className="segmented">
-                  {["Board", "Table"].map((t) => (
-                    <button
-                      className={tab === t ? "selected" : ""}
-                      onClick={() => setTab(t)}
-                      key={t}
-                    >
-                      {t}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              {tab === "Board" ? (
-                <div className="kanban">
-                  {stages.map((stage) => (
-                    <section className="kanban-col" key={stage}>
-                      <div className="kanban-head">
-                        <span className={`stage-dot ${stage.toLowerCase()}`} />
-                        <h3>{stage}</h3>
-                        <span>
-                          {
-                            s.applications.filter((a) => a.stage === stage)
-                              .length
-                          }
-                        </span>
-                      </div>
-                      {s.applications
-                        .filter((a) => a.stage === stage)
-                        .map((a) => {
-                          const j = s.jobs.find((j) => j.id === a.jobId);
-                          if (
-                            !j ||
-                            !`${j.title} ${j.company}`
-                              .toLowerCase()
-                              .includes(query.toLowerCase())
-                          )
-                            return null;
-                          return (
-                            <button
-                              className="kanban-card"
-                              key={a.id}
-                              onClick={() => {
-                                setSelected(j);
-                                setModal("application");
-                              }}
-                            >
-                              <span className="mini-company">
-                                {initials(j.company)}
-                              </span>
-                              <span className="company-label">{j.company}</span>
-                              <h4>{j.title}</h4>
-                              <div>
-                                <span>
-                                  <MapPin size={11} />
-                                  {j.location}
-                                </span>
-                                <ArrowUpRight size={14} />
-                              </div>
-                              {a.followUp && (
-                                <small>
-                                  Follow up{" "}
-                                  {new Date(a.followUp).toLocaleDateString()}
-                                </small>
-                              )}
-                            </button>
-                          );
-                        })}
-                      <div className="kanban-hint">
-                        {stage === "Saved"
-                          ? "Save a role to start here"
-                          : "Move applications here as they progress"}
-                      </div>
-                    </section>
-                  ))}
-                </div>
-              ) : (
-                <div className="panel table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Role / Company</th>
-                        <th>Status</th>
-                        <th>Submitted</th>
-                        <th>CV version</th>
-                        <th>Next step</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {s.applications.map((a) => {
-                        const j = s.jobs.find((j) => j.id === a.jobId);
-                        if (
-                          !j ||
-                          !`${j.title} ${j.company}`
-                            .toLowerCase()
-                            .includes(query.toLowerCase())
-                        )
-                          return null;
-                        return (
-                          <tr
-                            key={a.id}
-                            onClick={() => {
-                              setSelected(j);
-                              setModal("application");
-                            }}
-                          >
-                            <td>
-                              <button className="text-button">{j.title}</button>
-                              <small>{j.company}</small>
-                            </td>
-                            <td>
-                              <Badge tone="purple">{a.stage}</Badge>
-                            </td>
-                            <td>
-                              {a.appliedAt
-                                ? new Date(a.appliedAt).toLocaleDateString()
-                                : "Not submitted"}
-                            </td>
-                            <td>
-                              {s.resumes.find((r) => r.id === a.resumeId)
-                                ?.name || "Not recorded"}
-                            </td>
-                            <td>
-                              {a.followUp
-                                ? new Date(a.followUp).toLocaleDateString()
-                                : "—"}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                  {!s.applications.length && (
-                    <Empty
-                      title="Your pipeline starts with one role"
-                      description="Save a job from Discover to begin tracking it."
-                    />
-                  )}
-                </div>
-              )}
-            </>
+            <ApplicationsPanel
+              s={s}
+              onFindJob={() => go("Discover Jobs")}
+              onOpenApplication={(job) => {
+                setSelected(job);
+                setModal("application");
+              }}
+            />
           )}
           {page === "Inbox" && (
             <>
@@ -2425,16 +2273,19 @@ function SettingsPanel({
               </Field>
             </div>
             <div className="form-grid">
-              <Field label="Daily collection target">
+              <Field
+                label="Max jobs per search & resume batch"
+                hint="1–10. Caps Discover crawl results and resume generation so batches stay fast."
+              >
                 <select
-                  value={settings.dailyTarget}
+                  value={Math.min(10, Math.max(1, settings.dailyTarget || 10))}
                   onChange={(e) =>
                     setSettings({ ...settings, dailyTarget: +e.target.value })
                   }
                 >
-                  {[10, 20, 50, 100, 200, 250, 300, 400, 500].map((n) => (
+                  {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
                     <option key={n} value={n}>
-                      {n} listings
+                      {n} job{n === 1 ? "" : "s"}
                     </option>
                   ))}
                 </select>

@@ -15,6 +15,8 @@ import {
 } from "lucide-react";
 import {
   DISCOVER_TITLE_PRESETS,
+  DISCOVER_STUDIO_BATCH_LIMIT,
+  clampDailyTarget,
   canonicalUrl,
   type StudioBatch,
   type StudioBatchItem,
@@ -40,10 +42,10 @@ const POSTED_OPTIONS: { value: PostedWithin; label: string }[] = [
 ];
 
 const LOADING_STEPS = [
-  "Reading search intent",
-  "Crawling job boards",
-  "Cleaning listings",
-  "Preparing preview",
+  "Reading your title, notes, and filters",
+  "Crawling employer boards",
+  "Matching workplace & keywords",
+  "Ranking & preparing results",
 ] as const;
 
 type CrawlJob = Job & {
@@ -185,6 +187,10 @@ export function DiscoverJobs({
     useState<StudioBatchItem | null>(null);
   const [description, setDescription] = useState("");
   const [batchAction, setBatchAction] = useState(false);
+  const [showSaveModal, setShowSaveModal] = useState(false);
+  const [pendingGenerate, setPendingGenerate] = useState<CrawlJob[] | null>(
+    null,
+  );
   const request = useRef<{ key: string; id: string } | null>(null);
   const batch = DEMO ? s.studioBatch : liveBatch;
   const batchActive = !!batch?.items.some(
@@ -209,9 +215,15 @@ export function DiscoverJobs({
             studioDraftId: item.draftId || undefined,
           })) || []
         : [];
+  const batchLimit = clampDailyTarget(
+    s.settings.dailyTarget ?? DISCOVER_STUDIO_BATCH_LIMIT,
+  );
   const selectedJobs = displayJobs.filter((job) => selected.has(jobKey(job)));
   const unsavedSelected = selectedJobs.filter(
     (job) => !job.alreadySaved && !batchItems.get(jobKey(job))?.saved,
+  );
+  const savedSelected = selectedJobs.filter(
+    (job) => job.alreadySaved || !!batchItems.get(jobKey(job))?.saved,
   );
   const allSelected =
     displayJobs.length > 0 &&
@@ -448,18 +460,25 @@ export function DiscoverJobs({
         crawled: Number(crawled.crawled || jobs.length),
         cleaned: Number(crawled.cleaned || jobs.length),
       });
+      const limit = clampDailyTarget(
+        s.settings.dailyTarget ?? DISCOVER_STUDIO_BATCH_LIMIT,
+      );
       setSelected(
         new Set(
           jobs
             .filter((j) => !j.alreadySaved)
-            .slice(0, 10)
+            .slice(0, limit)
             .map(jobKey),
         ),
       );
       setShowResults(true);
       if (jobs.length) {
         setError("");
-        notify(`Crawled ${jobs.length} cleaned roles — select to save`);
+        const unsavedCount = jobs.filter((j) => !j.alreadySaved).length;
+        if (unsavedCount > 0) setShowSaveModal(true);
+        notify(
+          `Found ${jobs.length} role${jobs.length === 1 ? "" : "s"} — save before generating resumes`,
+        );
       } else {
         const errors = Array.isArray(crawled.sourceErrors)
           ? crawled.sourceErrors
@@ -487,26 +506,47 @@ export function DiscoverJobs({
   function toggleSelect(key: string) {
     setSelected((prev) => {
       const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
+      if (next.has(key)) {
+        next.delete(key);
+        return next;
+      }
+      if (next.size >= batchLimit) {
+        notify(`Select up to ${batchLimit} jobs at a time (Settings).`);
+        return prev;
+      }
+      next.add(key);
       return next;
     });
   }
 
   function toggleSelectAll() {
-    setSelected(allSelected ? new Set() : new Set(displayJobs.map(jobKey)));
+    if (allSelected) {
+      setSelected(new Set());
+      return;
+    }
+    setSelected(
+      new Set(displayJobs.slice(0, batchLimit).map(jobKey)),
+    );
+    if (displayJobs.length > batchLimit) {
+      notify(`Selected the top ${batchLimit} jobs (Settings limit).`);
+    }
   }
 
-  async function saveSelected() {
+  async function saveSelected(opts?: { promptGenerate?: boolean }) {
     if (!unsavedSelected.length) return;
     setSaving(true);
     setError("");
+    const toSave = [...unsavedSelected];
     try {
       const result = await act("discovery.keep", {
-        jobs: unsavedSelected.map(posting),
+        jobs: toSave.map(posting),
       });
       if (!result) throw Error("Could not save selected jobs.");
-      const saved = new Set(unsavedSelected.map(jobKey));
+      const saved = new Set(toSave.map(jobKey));
+      const justSaved = toSave.map((job) => ({
+        ...job,
+        alreadySaved: true,
+      }));
       setCrawlJobs((jobs) =>
         jobs.map((job) =>
           saved.has(jobKey(job)) ? { ...job, alreadySaved: true } : job,
@@ -522,9 +562,13 @@ export function DiscoverJobs({
           },
       );
       setSelected(new Set());
+      setShowSaveModal(false);
       notify(
         `Saved ${result.savedIds?.length ?? saved.size} jobs to Applications`,
       );
+      if (opts?.promptGenerate !== false && justSaved.length && sourceId) {
+        setPendingGenerate(justSaved.slice(0, batchLimit));
+      }
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -534,12 +578,30 @@ export function DiscoverJobs({
 
   async function startBatch(jobs: CrawlJob[], regenerate = false) {
     if (!sourceId || !jobs.length || batchAction || batchActive) return;
+    const eligible = jobs
+      .filter(
+        (job) =>
+          regenerate ||
+          job.alreadySaved ||
+          !!batchItems.get(jobKey(job))?.saved,
+      )
+      .slice(0, batchLimit);
+    if (!eligible.length) {
+      setError("Save selected jobs first, then generate resumes.");
+      notify("Save selected jobs first, then generate resumes.");
+      return;
+    }
+    if (eligible.length < jobs.length && !regenerate) {
+      notify(
+        `Generating ${eligible.length} saved job${eligible.length === 1 ? "" : "s"} (limit ${batchLimit}).`,
+      );
+    }
     setBatchAction(true);
     setError("");
     const key = JSON.stringify([
       sourceId,
       regenerate,
-      ...jobs.map(jobKey).sort(),
+      ...eligible.map(jobKey).sort(),
     ]);
     if (request.current?.key !== key)
       request.current = { key, id: crypto.randomUUID() };
@@ -547,7 +609,7 @@ export function DiscoverJobs({
       const result = await act("studio.batch.start", {
         requestId: request.current.id,
         libraryResumeId: sourceId,
-        jobs: jobs.map(posting),
+        jobs: eligible.map(posting),
         regenerate,
       });
       if (!result?.batch) throw Error("Could not start resume generation.");
@@ -597,15 +659,24 @@ export function DiscoverJobs({
       {scanning && (
         <div className="discover-loading" role="status" aria-live="polite">
           <div className="discover-loading-card">
-            <img src="/logo.png" alt="" width={48} height={48} />
+            <div className="discover-loading-orb" aria-hidden>
+              <span className="discover-loading-ring" />
+              <span className="discover-loading-ring delay" />
+              <img src="/logo.png" alt="" width={48} height={48} />
+            </div>
             <h2>{loadLabel}</h2>
-            <p>This can take a moment while boards and ranking finish.</p>
+            <p>
+              Searching with your title, workplace, date window, and notes —
+              hang tight while boards are crawled and ranked.
+            </p>
             <div className="discover-loading-bar" aria-hidden>
               <span
+                className="discover-loading-bar-fill"
                 style={{
                   width: `${((loadStep + 1) / LOADING_STEPS.length) * 100}%`,
                 }}
               />
+              <span className="discover-loading-bar-shine" />
             </div>
             <ol className="discover-loading-steps">
               {LOADING_STEPS.map((step, i) => (
@@ -619,7 +690,13 @@ export function DiscoverJobs({
                         : undefined
                   }
                 >
-                  {i < loadStep ? <Check size={14} /> : <span>{i + 1}</span>}
+                  {i < loadStep ? (
+                    <Check size={14} />
+                  ) : i === loadStep ? (
+                    <span className="discover-loading-dot" />
+                  ) : (
+                    <span>{i + 1}</span>
+                  )}
                   {step}
                 </li>
               ))}
@@ -823,7 +900,8 @@ export function DiscoverJobs({
                 {crawlStats
                   ? `Fetched ${crawlStats.crawled} · cleaned ${crawlStats.cleaned} · showing ${crawlJobs.length}`
                   : `${displayJobs.length} jobs`}
-                . Select jobs to generate resumes or save to Applications.
+                . Save to Applications first, then generate up to {batchLimit}{" "}
+                resumes per batch.
               </p>
             </div>
             <div className="discover-results-actions">
@@ -1031,7 +1109,9 @@ export function DiscoverJobs({
               className="studio-batch-bar"
               aria-label="Selected jobs actions"
             >
-              <Badge tone="purple">{selectedJobs.length} selected</Badge>
+              <Badge tone="purple">
+                {selectedJobs.length}/{batchLimit} selected
+              </Badge>
               <select
                 aria-label="Source resume"
                 value={sourceId}
@@ -1057,11 +1137,23 @@ export function DiscoverJobs({
               </Button>
               <Button
                 small
-                disabled={locked || batchActive || !sourceId}
-                onClick={() => void startBatch(selectedJobs)}
+                disabled={
+                  locked ||
+                  batchActive ||
+                  !sourceId ||
+                  !savedSelected.length ||
+                  unsavedSelected.length > 0
+                }
+                onClick={() => void startBatch(savedSelected)}
               >
                 <Wand2 size={14} aria-hidden="true" /> Generate resumes
               </Button>
+              {unsavedSelected.length > 0 && (
+                <span className="discover-table-muted">
+                  Save {unsavedSelected.length} job
+                  {unsavedSelected.length === 1 ? "" : "s"} before generating
+                </span>
+              )}
             </div>
           )}
         </section>
@@ -1093,6 +1185,82 @@ export function DiscoverJobs({
               Generate resume
             </Button>
           </form>
+        </Modal>
+      )}
+      {showSaveModal && unsavedSelected.length > 0 && (
+        <Modal
+          title="Save jobs"
+          description={`Save ${unsavedSelected.length} selected job${
+            unsavedSelected.length === 1 ? "" : "s"
+          } to Applications, then generate tailored resumes.`}
+          onClose={() => setShowSaveModal(false)}
+        >
+          <div className="form-stack">
+            <p className="muted">
+              Up to {batchLimit} jobs per batch (Settings). You can adjust the
+              selection in the table before saving.
+            </p>
+            {error && <p className="error-text">{error}</p>}
+            <div className="form-actions-row">
+              <Button
+                secondary
+                disabled={locked || saving}
+                onClick={() => setShowSaveModal(false)}
+              >
+                Dismiss
+              </Button>
+              <Button
+                disabled={locked || saving || !unsavedSelected.length}
+                onClick={() => void saveSelected({ promptGenerate: true })}
+              >
+                {saving ? "Saving…" : "Save jobs"}
+              </Button>
+            </div>
+          </div>
+        </Modal>
+      )}
+      {pendingGenerate && pendingGenerate.length > 0 && (
+        <Modal
+          title="Generate resumes for all"
+          description={`Create tailored resumes for ${pendingGenerate.length} saved job${
+            pendingGenerate.length === 1 ? "" : "s"
+          }.`}
+          onClose={() => setPendingGenerate(null)}
+        >
+          <div className="form-stack">
+            {!sourceId && (
+              <p className="error-text">
+                Upload or select a source resume in Studio before generating.
+              </p>
+            )}
+            {error && <p className="error-text">{error}</p>}
+            <div className="form-actions-row">
+              <Button
+                secondary
+                disabled={locked || batchAction}
+                onClick={() => setPendingGenerate(null)}
+              >
+                Later
+              </Button>
+              <Button
+                disabled={
+                  locked ||
+                  batchAction ||
+                  batchActive ||
+                  !sourceId ||
+                  !pendingGenerate.length
+                }
+                onClick={() => {
+                  const jobs = pendingGenerate;
+                  setPendingGenerate(null);
+                  void startBatch(jobs);
+                }}
+              >
+                <Wand2 size={14} aria-hidden="true" />{" "}
+                {batchAction ? "Starting…" : "Generate resumes"}
+              </Button>
+            </div>
+          </div>
         </Modal>
       )}
     </div>

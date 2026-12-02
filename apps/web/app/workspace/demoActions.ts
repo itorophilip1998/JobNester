@@ -280,7 +280,7 @@ function demoAction(s: AppState, action: string, d: any): AppState {
   if (action === "discovery.search") {
     n.settings = {
       ...n.settings,
-      dailyTarget: 10,
+      dailyTarget: Math.min(10, Math.max(1, Number(d.dailyTarget) || 10)),
       discoveryTitle: d.title,
       discoveryWorkplace: d.workplace,
       discoveryPrompt: d.prompt || "",
@@ -772,6 +772,32 @@ function demoAction(s: AppState, action: string, d: any): AppState {
       plainText = plainTextFromStructured(structured);
       atsFit = scoreAtsFit(plainText, jdText, keywords);
     }
+    const jdTitle =
+      emphasis.find((t) =>
+        /\b(engineer|developer|architect|manager|designer|scientist|analyst)\b/i.test(
+          t,
+        ),
+      ) ||
+      jdText
+        .split(/\n/)
+        .map((l: string) => l.trim())
+        .find(
+          (l: string) =>
+            l.length > 3 &&
+            l.length < 120 &&
+            /\b(engineer|developer|architect|manager|designer|scientist|analyst)\b/i.test(
+              l,
+            ),
+        ) ||
+      "Software Engineer";
+    const tailored = tailorStudioResumeForJob(
+      structured,
+      { title: jdTitle, description: jdText },
+      structured,
+    );
+    structured = tailored.structured;
+    plainText = tailored.plainText;
+    atsFit = tailored.atsFit;
     const draft = {
       id: crypto.randomUUID(),
       libraryResumeId: library.id,

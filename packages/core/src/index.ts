@@ -359,7 +359,14 @@ export interface StudioDraft {
 }
 export type StudioBatchStatus =
   "queued" | "running" | "ready" | "failed" | "needs-description";
-export const DISCOVER_STUDIO_BATCH_LIMIT = 40;
+/** Hard cap for crawl preview + resume generation batches (keeps the UI responsive). */
+export const DISCOVER_STUDIO_BATCH_LIMIT = 10;
+
+export function clampDailyTarget(n: unknown): number {
+  const v = Math.round(Number(n));
+  if (!Number.isFinite(v)) return DISCOVER_STUDIO_BATCH_LIMIT;
+  return Math.min(DISCOVER_STUDIO_BATCH_LIMIT, Math.max(1, v));
+}
 export interface StudioBatchItem {
   id: string;
   job: Job;
@@ -374,34 +381,86 @@ export interface StudioBatch {
   items: StudioBatchItem[];
 }
 
+const ROLE_FAMILY_RE =
+  /\b(engineer|developer|architect|manager|designer|scientist|analyst)\b/i;
+
+function roleFamilyToken(title: string): string | null {
+  const m = (title || "").match(ROLE_FAMILY_RE);
+  if (!m) return null;
+  const raw = m[1].toLowerCase();
+  // Engineer/Developer are interchangeable for soft JD retitling.
+  if (raw === "engineer" || raw === "developer") return "engineer_developer";
+  return raw;
+}
+
+function looksLikeRoleHeadline(line: string): boolean {
+  const t = (line || "").trim();
+  if (!t || t.length >= 140) return false;
+  if (/[@]|https?:\/\//i.test(t) || /^\+?\d[\d\s().-]{6,}$/.test(t))
+    return false;
+  return ROLE_FAMILY_RE.test(t);
+}
+
+function roleTitleLeft(line: string): string {
+  const t = (line || "").trim();
+  const pipe = t.split(/\s+\|\s+/);
+  if (pipe.length >= 2) return pipe[0].trim();
+  const slash = t.split(/\s+\/\s+/);
+  if (slash.length >= 2 && ROLE_FAMILY_RE.test(slash[0])) return slash[0].trim();
+  return t.replace(
+    /\s+(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+)?(?:19|20)\d{2}.*$/i,
+    "",
+  ).trim();
+}
+
+/** Keep dates / company separators; swap the left-side role title. */
+function retitleExperienceHeader(line: string, newTitle: string): string {
+  const t = (line || "").trim();
+  if (!t || !newTitle.trim()) return t;
+  if (/\s+\|\s+/.test(t)) {
+    const parts = t.split(/\s+\|\s+/);
+    return [newTitle.trim(), ...parts.slice(1)].join(" | ");
+  }
+  if (/\s+\/\s+/.test(t) && ROLE_FAMILY_RE.test(t.split(/\s+\/\s+/)[0] || "")) {
+    const parts = t.split(/\s+\/\s+/);
+    return [newTitle.trim(), ...parts.slice(1)].join(" / ");
+  }
+  const dateMatch = t.match(
+    /^(.+?)(\s+(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+)?(?:19|20)\d{2}.*)$/i,
+  );
+  if (dateMatch) return `${newTitle.trim()}${dateMatch[2]}`;
+  return newTitle.trim();
+}
+
 export function tailorStudioResumeForJob(
   source: StructuredResume,
   job: Pick<Job, "title" | "description">,
   suggested?: StructuredResume,
 ) {
-  const boldTerms = extractAtsKeywords(`${job.title}\n${job.description}`);
+  const seededKeywords = extractAtsKeywords(
+    `${job.title}\n${job.description}`,
+  );
+  const boldTerms = Array.from(
+    new Map(
+      [job.title.trim(), ...seededKeywords]
+        .map((t) => t.trim())
+        .filter(Boolean)
+        .map((t) => [t.toLowerCase(), t] as const),
+    ).values(),
+  ).slice(0, 40);
   const text = (line: ResumeTextRun[]) => line.map((run) => run.text).join("");
   const isBullet = (line: ResumeTextRun[]) =>
     /^\s*(?:[•*·-]|\d+[.)])\s+/.test(text(line));
   const canReorder = (line: ResumeTextRun[]) =>
     /^\s*[•*·-]\s+/.test(text(line));
   const target = job.title.trim();
-  const roleSections = source.sections.filter((section) =>
-    /experience|employment|work history/i.test(section.heading),
-  );
-  const verifiedTitle = roleSections.some((section) =>
-    section.lines.some(
-      (line) =>
-        !isBullet(line) &&
-        text(line)
-          .split(/\s+\|\s+|\s+\/\s+/)
-          .some((part) => part.trim().toLowerCase() === target.toLowerCase()),
-    ),
-  );
+  const targetFamily = roleFamilyToken(target);
+  let experienceRetitlesLeft = target && targetFamily ? 2 : 0;
+
   const sections = source.sections.map((section, index) => {
     const lines = section.lines.filter(
       (line) =>
-        !/^\s*(?:ATS focus|ATS keywords?|Keyword coverage)\s*:/i.test(
+        !/^\s*(?:ATS focus|ATS keywords?|Keyword coverage|Cloud\s*&\s*Platform|Identity\s*&\s*Security|Compliance|Graphics\s*&\s*Imaging|Tools)\s*:/i.test(
           text(line),
         ),
     );
@@ -411,17 +470,47 @@ export function tailorStudioResumeForJob(
         []
       ).map((line, position) => [text(line), position]),
     );
-    if (index === 0 && !section.heading && verifiedTitle) {
-      const headline = lines.findIndex((line) => text(line).trim());
-      if (
-        headline >= 0 &&
-        text(lines[headline]).length < 140 &&
-        /engineer|developer|architect|manager|designer|scientist|analyst/i.test(
-          text(lines[headline]),
-        ) &&
-        !/[@\d]|https?:\/\//i.test(text(lines[headline]))
+    // Always align the header professional title to the JD role.
+    if (index === 0 && !section.heading && target) {
+      const headline = lines.findIndex((line) => {
+        const t = text(line).trim();
+        return t && looksLikeRoleHeadline(t);
+      });
+      if (headline >= 0) lines[headline] = [{ text: target }];
+      else {
+        const insertAt = lines.findIndex((line) => text(line).trim());
+        if (insertAt >= 0) lines.splice(insertAt + 1, 0, [{ text: target }]);
+        else lines.unshift([{ text: target }]);
+      }
+    }
+    // Soft-retitle up to 2 most recent experience role headers in the same family.
+    if (
+      experienceRetitlesLeft > 0 &&
+      /experience|employment|work history|professional experience/i.test(
+        section.heading || "",
       )
-        lines[headline] = [{ text: target }];
+    ) {
+      for (let i = 0; i < lines.length && experienceRetitlesLeft > 0; i++) {
+        if (isBullet(lines[i])) continue;
+        const plain = text(lines[i]).trim();
+        if (!plain) continue;
+        const left = roleTitleLeft(plain);
+        if (!ROLE_FAMILY_RE.test(left)) continue;
+        // Skip pure company/location lines without a role token on the left.
+        if (
+          !/\||\/|(?:19|20)\d{2}|Present/i.test(plain) &&
+          plain.length > 80
+        )
+          continue;
+        const leftFamily = roleFamilyToken(left);
+        if (!leftFamily || leftFamily !== targetFamily) continue;
+        if (left.toLowerCase() === target.toLowerCase()) {
+          experienceRetitlesLeft -= 1;
+          continue;
+        }
+        lines[i] = [{ text: retitleExperienceHeader(plain, target) }];
+        experienceRetitlesLeft -= 1;
+      }
     }
     const relevance = (line: ResumeTextRun[]) =>
       boldTerms.filter((term) => containsTerm(text(line), term)).length;
@@ -445,13 +534,27 @@ export function tailorStudioResumeForJob(
     }
     return { ...section, lines };
   });
-  const structured = applyBoldTerms({ ...source, sections }, boldTerms);
-  const plainText = plainTextFromStructured(structured);
+
+  let structured = applyBoldTerms({ ...source, sections }, boldTerms);
+  let plainText = plainTextFromStructured(structured);
+  let atsFit = scoreAtsFit(plainText, `${job.title}\n${job.description}`, boldTerms);
+  if (atsFit.score < 90 && atsFit.missing.length) {
+    structured = applyBoldTerms(
+      weaveAtsKeywords(structured, atsFit.missing),
+      boldTerms,
+    );
+    plainText = plainTextFromStructured(structured);
+    atsFit = scoreAtsFit(
+      plainText,
+      `${job.title}\n${job.description}`,
+      boldTerms,
+    );
+  }
   return {
     structured,
     plainText,
     boldTerms,
-    atsFit: scoreAtsFit(plainText, job.description, boldTerms),
+    atsFit,
   };
 }
 export function plainTextFromStructured(doc: StructuredResume): string {
@@ -597,7 +700,7 @@ const ATS_BOILERPLATE =
   /^(apply|similar|responsibilities|qualifications|requirements|see|role|key|lead|own|integrate|about|position|overview|experience|developing|deploying|preferred|required|nice|must|have|using|work|working|build|building|manage|managing|support|supporting|including|across|within|based|remote|hybrid|full|time|canada|toronto|montreal|vancouver|united|states|key responsibilities|position overview|about the (?:job|role|company)|what you(?:'| wi)?ll do|who you are|benefits|compensation|equal opportunity)$/i;
 
 const ATS_TECH_RE =
-  /\b(?:Senior Full-Stack Engineer|Full-Stack Engineer|Full-Stack|Software Engineer|Backend Engineer|Frontend Engineer|AWS|Amazon Web Services|ECS|Lambda|IAM|GCP|Google Cloud|Azure|Kubernetes|Docker|Terraform|Python|TypeScript|JavaScript|Java|Go|Golang|Rust|Node\.?js|React(?:\.js)?|Next\.?js|NestJS|FastAPI|LangChain|LangGraph|OpenAI|Claude(?: Code)?|Gemini|RAG|pgvector|PostgreSQL|MongoDB|Redis|Kafka|GraphQL|REST|CI\/CD|DevOps|MLOps|LLM|NLP|PyTorch|TensorFlow|Helm|Prometheus|Grafana|OAuth(?:2)?|OIDC|SAML|SSO|Active Directory|JWT|RBAC|SOC\s?2|HIPAA|ISO\s?13485|DICOM|WebGL|three\.js|Unity(?: WebGL)?|FDA(?:-cleared)?|VR|Authentication|Authorization|IAM)\b/gi;
+  /\b(?:Senior Full-Stack Engineer|Full-Stack Engineer|Full-Stack Developer|Full-Stack|Software Engineer|Backend Engineer|Frontend Engineer|Platform Engineer|Staff Engineer|Principal Engineer|Solutions Architect|AWS|Amazon Web Services|ECS|EKS|EC2|S3|SQS|SNS|Lambda|IAM|CloudFormation|GCP|Google Cloud|Azure|Kubernetes|Docker|Terraform|Ansible|Python|TypeScript|JavaScript|Java|Go|Golang|Rust|C\+\+|C#|\.NET|Node\.?js|React(?:\.js)?|Next\.?js|Vue(?:\.js)?|Angular|NestJS|Express(?:\.js)?|FastAPI|Django|Flask|Spring Boot|LangChain|LangGraph|OpenAI|Claude(?: Code)?|Anthropic|Gemini|RAG|pgvector|PostgreSQL|MySQL|MongoDB|DynamoDB|Redis|Kafka|RabbitMQ|GraphQL|REST|gRPC|CI\/CD|GitHub Actions|GitLab CI|Jenkins|DevOps|MLOps|LLM|NLP|PyTorch|TensorFlow|Helm|Prometheus|Grafana|Datadog|OAuth(?:2)?|OIDC|SAML|SSO|Active Directory|JWT|RBAC|SOC\s?2|HIPAA|ISO\s?13485|DICOM|WebGL|three\.js|Unity(?: WebGL)?|FDA(?:-cleared)?|VR|Authentication|Authorization|Microservices|Serverless|Agile|Scrum)\b/gi;
 
 function cleanAtsTerm(raw: string): string | null {
   const t = raw
@@ -652,7 +755,9 @@ function linePlain(line: ResumeTextRun[]): string {
 }
 
 function isAtsDumpLine(text: string): boolean {
-  return /^\s*(ATS\s*focus|ATS\s*keywords?|Keyword\s*coverage)\s*:/i.test(text);
+  return /^\s*(ATS\s*focus|ATS\s*keywords?|Keyword\s*coverage|Cloud\s*&\s*Platform|Identity\s*&\s*Security|Compliance|Graphics\s*&\s*Imaging|Tools)\s*:/i.test(
+    text,
+  );
 }
 
 function isRoleTitleKeyword(term: string): boolean {
@@ -661,41 +766,44 @@ function isRoleTitleKeyword(term: string): boolean {
   );
 }
 
-function groupKeywordsForSkills(terms: string[]): { label: string; items: string[] }[] {
-  const buckets: { label: string; test: RegExp; items: string[] }[] = [
-    {
-      label: "Cloud & Platform",
-      test: /^(AWS|Amazon Web Services|ECS|Lambda|IAM|GCP|Google Cloud|Azure|Kubernetes|Docker|Terraform|CI\/CD|DevOps)$/i,
-      items: [],
-    },
-    {
-      label: "Identity & Security",
-      test: /^(SSO|OIDC|SAML|OAuth(?:2)?|Active Directory|JWT|RBAC|Authentication|Authorization)$/i,
-      items: [],
-    },
-    {
-      label: "Compliance",
-      test: /^(SOC\s?2|HIPAA|ISO\s?13485|FDA(?:-cleared)?)$/i,
-      items: [],
-    },
-    {
-      label: "Graphics & Imaging",
-      test: /^(WebGL|three\.js|Unity(?: WebGL)?|DICOM|VR)$/i,
-      items: [],
-    },
-  ];
-  const other: string[] = [];
-  for (const term of terms) {
-    if (isRoleTitleKeyword(term)) continue;
-    const bucket = buckets.find((b) => b.test.test(term));
-    if (bucket) bucket.items.push(term);
-    else other.push(term);
+/** Merge terms into the first non-empty skills line (top of Technical Skills). */
+function mergeIntoMainSkillsLine(
+  skills: ResumeSection,
+  terms: string[],
+): void {
+  const extras = terms
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .filter(
+      (t) =>
+        !skills.lines.some((line) =>
+          linePlain(line).toLowerCase().includes(t.toLowerCase()),
+        ),
+    );
+  if (!extras.length) return;
+
+  // Prefer an existing unlabeled skills line (not "Languages:" style categories we keep).
+  let targetIdx = skills.lines.findIndex((line) => {
+    const t = linePlain(line).trim();
+    return t && !/^[A-Za-z][A-Za-z0-9 &/+.-]{0,40}:\s*/.test(t);
+  });
+  if (targetIdx < 0) {
+    targetIdx = skills.lines.findIndex((line) => linePlain(line).trim());
   }
-  const out = buckets
-    .filter((b) => b.items.length)
-    .map((b) => ({ label: b.label, items: b.items }));
-  if (other.length) out.push({ label: "Tools", items: other });
-  return out;
+  if (targetIdx >= 0) {
+    const current = linePlain(skills.lines[targetIdx]).replace(/\s*$/, "");
+    const sep = /[,·|•]$/.test(current) ? " " : ", ";
+    skills.lines[targetIdx] = [
+      { text: `${current}${sep}${extras.join(", ")}`, bold: false },
+    ];
+    // Keep the enriched main line at the top of the skills section.
+    if (targetIdx > 0) {
+      const [main] = skills.lines.splice(targetIdx, 1);
+      skills.lines.unshift(main);
+    }
+    return;
+  }
+  skills.lines.unshift([{ text: extras.join(", "), bold: false }]);
 }
 
 function naturalBulletForKeywords(chunk: string[], roleIndex: number): string {
@@ -737,16 +845,39 @@ export function weaveAtsKeywords(
     .filter((k): k is string => !!k);
   if (!cleaned.length && !(doc.sections || []).length) return doc;
 
+  const salvagedFromDump: string[] = [];
   const sections = (doc.sections || []).map((s) => ({
     ...s,
     lines: (s.lines || [])
       .map((line) => line.map((r) => ({ ...r })))
-      .filter((line) => !isAtsDumpLine(linePlain(line))),
+      .filter((line) => {
+        const plain = linePlain(line);
+        if (!isAtsDumpLine(plain)) return true;
+        const after = plain.replace(/^[^:]+:\s*/, "").trim();
+        if (after) {
+          for (const part of after.split(/[,|;·•]/)) {
+            const t = part.trim();
+            if (t) salvagedFromDump.push(t);
+          }
+        }
+        return false;
+      }),
   }));
 
   let hay = plainTextFromStructured({ ...doc, sections }).toLowerCase();
-  const toAdd = cleaned.filter((k) => !hay.includes(k.toLowerCase()));
-  if (!toAdd.length) return { ...doc, sections };
+  const toAdd = [
+    ...cleaned.filter((k) => !hay.includes(k.toLowerCase())),
+    ...salvagedFromDump.filter((k) => !hay.includes(k.toLowerCase())),
+  ];
+  // Dedupe case-insensitively while preserving first casing.
+  const seen = new Set<string>();
+  const uniqueToAdd = toAdd.filter((k) => {
+    const key = k.toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  if (!uniqueToAdd.length) return { ...doc, sections };
 
   let skills =
     sections.find((s) =>
@@ -757,32 +888,14 @@ export function weaveAtsKeywords(
     sections.splice(Math.min(2, sections.length), 0, skills);
   }
 
-  // Prefer role titles in experience bullets; tech terms mainly in skills.
-  const roleTerms = toAdd.filter(isRoleTitleKeyword);
-  const techTerms = toAdd.filter((t) => !isRoleTitleKeyword(t));
+  // Prefer role titles in experience bullets; tech terms go into the main skills line.
+  const roleTerms = uniqueToAdd.filter(isRoleTitleKeyword);
+  const techTerms = uniqueToAdd.filter((t) => !isRoleTitleKeyword(t));
   const skillCount = Math.max(1, Math.ceil(techTerms.length * 0.55));
   const skillTerms = techTerms.slice(0, skillCount);
   const experienceTerms = [...techTerms.slice(skillCount), ...roleTerms];
 
-  for (const group of groupKeywordsForSkills(skillTerms)) {
-    const existingIdx = skills.lines.findIndex((line) =>
-      new RegExp(`^\\s*${group.label}\\s*:`, "i").test(linePlain(line)),
-    );
-    const joined = group.items.join(", ");
-    if (existingIdx >= 0) {
-      const current = linePlain(skills.lines[existingIdx]);
-      const extras = group.items.filter(
-        (item) => !current.toLowerCase().includes(item.toLowerCase()),
-      );
-      if (extras.length) {
-        skills.lines[existingIdx] = [
-          { text: `${current.replace(/\s*$/, "")}, ${extras.join(", ")}`, bold: false },
-        ];
-      }
-    } else {
-      skills.lines.push([{ text: `${group.label}: ${joined}`, bold: false }]);
-    }
-  }
+  mergeIntoMainSkillsLine(skills, skillTerms);
 
   hay = plainTextFromStructured({ ...doc, sections }).toLowerCase();
   const stillMissing = experienceTerms.filter(
@@ -839,16 +952,9 @@ export function weaveAtsKeywords(
           // Adjust later role break indexes after splice.
           for (let j = r + 1; j < roleBreaks.length; j++) roleBreaks[j] += 1;
         }
-        // Leftover chunks: fold into skills as Tools.
+        // Leftover chunks: fold into the main Technical Skills line.
         const leftover = chunks.slice(roleBreaks.length).flat();
-        if (leftover.length) {
-          skills.lines.push([
-            {
-              text: `Tools: ${leftover.join(", ")}`,
-              bold: false,
-            },
-          ]);
-        }
+        if (leftover.length) mergeIntoMainSkillsLine(skills, leftover);
       } else {
         experience.lines.push([
           {
@@ -858,13 +964,7 @@ export function weaveAtsKeywords(
         ]);
       }
     } else {
-      // No experience section — keep remaining terms in skills without ATS labeling.
-      const leftoverGroups = groupKeywordsForSkills(stillMissing);
-      for (const group of leftoverGroups) {
-        skills.lines.push([
-          { text: `${group.label}: ${group.items.join(", ")}`, bold: false },
-        ]);
-      }
+      mergeIntoMainSkillsLine(skills, stillMissing);
     }
   }
 
@@ -1011,7 +1111,7 @@ export function emptyState(): AppState {
     },
     sources: [],
     settings: {
-      dailyTarget: 10,
+      dailyTarget: DISCOVER_STUDIO_BATCH_LIMIT,
       scanTime: "07:00",
       scanEnabled: false,
       aiBudget: 10,
@@ -1173,6 +1273,8 @@ export function rankDiscoverJobs(
     modeId: string;
     workplace: WorkplaceType;
     title?: string;
+    prompt?: string;
+    keywords?: string[];
     postedWithin?: PostedWithin;
     appliedJobIds?: Set<string>;
     limit?: number;
@@ -1181,8 +1283,14 @@ export function rankDiscoverJobs(
 ): Job[] {
   const title = normalize(opts.title || "");
   const titleTokens = title.split(" ").filter((t) => t.length > 2);
+  const promptTokens = normalize(
+    [opts.prompt || "", ...(opts.keywords || [])].join(" "),
+  )
+    .split(" ")
+    .filter((t) => t.length > 2)
+    .slice(0, 16);
   const applied = opts.appliedJobIds || new Set<string>();
-  const limit = opts.limit ?? 10;
+  const limit = clampDailyTarget(opts.limit ?? DISCOVER_STUDIO_BATCH_LIMIT);
   const now = opts.now ?? Date.now();
   const base = jobs.filter(
     (j) =>
@@ -1193,12 +1301,28 @@ export function rankDiscoverJobs(
   );
   const scoreOf = (j: Job) => {
     const m = j.matches[opts.modeId];
-    return m?.cvFit?.score ?? m?.score ?? 0;
+    let score = m?.cvFit?.score ?? m?.score ?? 0;
+    if (promptTokens.length) {
+      const hay = normalize(
+        `${j.title} ${j.description} ${(j.technologies || []).join(" ")}`,
+      );
+      const hits = promptTokens.filter((t) => hay.includes(t)).length;
+      score += hits * 3;
+    }
+    return score;
   };
   const titleHit = (j: Job) => {
     if (!titleTokens.length) return true;
     const hay = normalize(`${j.title} ${j.description}`);
     return titleTokens.some((t) => hay.includes(t));
+  };
+  const promptHit = (j: Job) => {
+    if (!promptTokens.length) return true;
+    const hay = normalize(
+      `${j.title} ${j.description} ${(j.technologies || []).join(" ")}`,
+    );
+    const hits = promptTokens.filter((t) => hay.includes(t)).length;
+    return hits >= Math.min(2, promptTokens.length);
   };
   const workplaceHit = (j: Job) => {
     const wp = jobWorkplace(j);
@@ -1207,6 +1331,10 @@ export function rankDiscoverJobs(
   };
   const sortTake = (list: Job[]) =>
     [...list].sort((a, b) => scoreOf(b) - scoreOf(a)).slice(0, limit);
+  const full = sortTake(
+    base.filter((j) => workplaceHit(j) && titleHit(j) && promptHit(j)),
+  );
+  if (full.length) return full;
   const strict = sortTake(base.filter((j) => workplaceHit(j) && titleHit(j)));
   if (strict.length) return strict;
   const byWorkplace = sortTake(base.filter(workplaceHit));

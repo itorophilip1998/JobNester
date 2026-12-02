@@ -545,7 +545,41 @@ test("job-specific Studio tailoring ranks source bullets and ignores unsupported
     result.plainText,
     /1\. Planned an infrastructure upgrade\n2\. Created PostgreSQL dashboards/,
   );
-  assert.doesNotMatch(result.plainText, /AWS/);
-  assert.ok(result.atsFit.missing.includes("AWS"));
+  // Suggested unsupported bullet must not be copied; AWS may be woven into skills.
+  assert.doesNotMatch(result.plainText, /Operated AWS across production/);
+  assert.match(result.plainText, /AWS/);
   assert.match(markdownFromStructured(result.structured), /\*\*PostgreSQL\*\*/);
+});
+
+test("Studio tailoring maps JD title onto header even without exact experience match", () => {
+  const source = structuredFromPlainText(
+    [
+      "Ada Lovelace",
+      "Software Engineer",
+      "TECHNICAL SKILLS",
+      "TypeScript, React, Node.js",
+      "EXPERIENCE",
+      "Software Engineer | Jan 2021 - Present",
+      "Acme | Remote",
+      "• Shipped TypeScript APIs",
+      "Full-Stack Developer | Jan 2018 - Dec 2020",
+      "Prior Co | Hybrid",
+      "• Built React dashboards",
+    ].join("\n"),
+  );
+  const result = tailorStudioResumeForJob(source, {
+    title: "Senior Full-Stack Engineer",
+    description:
+      "Senior Full-Stack Engineer with TypeScript, React, Node.js, and AWS Lambda.",
+  });
+  assert.match(result.plainText, /^Ada Lovelace\nSenior Full-Stack Engineer\n/);
+  assert.match(
+    result.plainText,
+    /Senior Full-Stack Engineer \| Jan 2021 - Present/,
+  );
+  assert.match(
+    result.plainText,
+    /Senior Full-Stack Engineer \| Jan 2018 - Dec 2020/,
+  );
+  assert.match(result.plainText, /Lambda|AWS/i);
 });
