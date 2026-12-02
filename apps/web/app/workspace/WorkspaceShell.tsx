@@ -484,6 +484,11 @@ export default function Workspace({
             reply: (next as any).__lastStudioEditReply,
             atsFit: (next as any).__lastStudioAtsFit,
           };
+        if (action === "source.suggest")
+          return {
+            ok: true,
+            ...((next as any).__lastSourceSuggest || { added: [], count: 0 }),
+          };
         return { ok: true };
       }
       const r = await apiFetch(`${API}/api/actions/${action}`, {
@@ -2429,9 +2434,35 @@ function SettingsPanel({
           <div className="panel-header">
             <div>
               <h2>Employer sources</h2>
-              <p>Add known employer boards to grow your discovery coverage.</p>
+              <p>
+                Add boards by URL or slug — or generate the next 10 with AI.
+                Discover also searches beyond your enabled list.
+              </p>
             </div>
-            <Building2 size={19} />
+            <div className="discover-results-actions">
+              <Button
+                small
+                secondary
+                disabled={busy}
+                onClick={async () => {
+                  const result = await act("source.suggest", {
+                    count: 10,
+                    title: s.settings.discoveryTitle || "",
+                    prompt: s.settings.discoveryPrompt || "",
+                  });
+                  if (result?.count)
+                    notify(
+                      `Added ${result.count} employer source${result.count === 1 ? "" : "s"}`,
+                    );
+                  else if (result)
+                    notify("No new boards left to suggest — try pasting a URL.");
+                }}
+              >
+                <Sparkles size={14} />
+                Generate 10 with AI
+              </Button>
+              <Building2 size={19} />
+            </div>
           </div>
           {s.sources.map((source) => (
             <div className="source-row" key={source.id}>
@@ -2463,22 +2494,34 @@ function SettingsPanel({
             onSubmit={async (e) => {
               e.preventDefault();
               const form = e.currentTarget;
+              const data = Object.fromEntries(new FormData(form));
               if (
                 await act(
                   "source.add",
-                  Object.fromEntries(new FormData(form)),
+                  data,
                   "Employer source added",
                 )
               )
                 form.reset();
             }}
           >
+            <Field
+              label="Careers / board URL"
+              hint="Paste a Greenhouse, Lever, or Ashby board link — company & provider fill in automatically."
+            >
+              <input
+                name="url"
+                type="url"
+                placeholder="https://boards.greenhouse.io/acme"
+              />
+            </Field>
             <div className="form-grid">
               <Field label="Company">
-                <input name="company" placeholder="Acme" required />
+                <input name="company" placeholder="Acme (optional with URL)" />
               </Field>
               <Field label="Provider">
-                <select name="provider">
+                <select name="provider" defaultValue="">
+                  <option value="">Auto from URL</option>
                   <option value="greenhouse">Greenhouse</option>
                   <option value="lever">Lever</option>
                   <option value="ashby">Ashby</option>
@@ -2487,12 +2530,11 @@ function SettingsPanel({
             </div>
             <Field
               label="Board identifier"
-              hint="The company’s board token/slug from its ATS careers URL."
+              hint="Slug only, or leave blank when you pasted a board URL above."
             >
               <input
                 name="board"
-                required
-                pattern="[a-zA-Z0-9_-]+"
+                pattern="[a-zA-Z0-9_-]*"
                 placeholder="acme"
               />
             </Field>

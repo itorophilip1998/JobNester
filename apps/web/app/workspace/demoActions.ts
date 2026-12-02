@@ -14,6 +14,54 @@ import {
   weaveAtsKeywords,
 } from "@jobnester/core";
 
+const DEMO_AI_SOURCES: {
+  company: string;
+  provider: "greenhouse" | "lever" | "ashby";
+  board: string;
+}[] = [
+  { company: "Datadog", provider: "greenhouse", board: "datadog" },
+  { company: "Figma", provider: "greenhouse", board: "figma" },
+  { company: "OpenAI", provider: "ashby", board: "openai" },
+  { company: "Ramp", provider: "ashby", board: "ramp" },
+  { company: "Cursor", provider: "ashby", board: "cursor" },
+  { company: "Spotify", provider: "lever", board: "spotify" },
+  { company: "Netflix", provider: "lever", board: "netflix" },
+  { company: "Plaid", provider: "greenhouse", board: "plaid" },
+  { company: "Retool", provider: "ashby", board: "retool" },
+  { company: "Atlassian", provider: "lever", board: "atlassian" },
+  { company: "GitLab", provider: "greenhouse", board: "gitlab" },
+  { company: "Canva", provider: "lever", board: "canva" },
+];
+
+function parseDemoBoardUrl(raw: string): {
+  company: string;
+  provider: "greenhouse" | "lever" | "ashby";
+  board: string;
+} | null {
+  const text = (raw || "").trim();
+  if (!text) return null;
+  try {
+    const url = new URL(/^https?:\/\//i.test(text) ? text : `https://${text}`);
+    const host = url.hostname.toLowerCase();
+    const path = url.pathname.replace(/\/+$/, "");
+    let m =
+      /greenhouse\.io$/i.test(host) && path.match(/^\/([a-zA-Z0-9_-]+)/);
+    if (m)
+      return {
+        company: m[1],
+        provider: "greenhouse",
+        board: m[1],
+      };
+    m = /lever\.co$/i.test(host) && path.match(/^\/([a-zA-Z0-9_-]+)/);
+    if (m) return { company: m[1], provider: "lever", board: m[1] };
+    m = /ashbyhq\.com$/i.test(host) && path.match(/^\/([a-zA-Z0-9_-]+)/);
+    if (m) return { company: m[1], provider: "ashby", board: m[1] };
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 function demoAction(s: AppState, action: string, d: any): AppState {
   const n = structuredClone(s);
   const now = new Date().toISOString();
@@ -344,14 +392,50 @@ function demoAction(s: AppState, action: string, d: any): AppState {
     localStorage.removeItem("jobnester-demo-ai-configured");
     n.aiConfigured = false;
   }
-  if (action === "source.add")
-    n.sources.push({
-      ...d,
-      id: crypto.randomUUID(),
-      enabled: true,
-      lastRun: null,
-      lastError: null,
-    });
+  if (action === "source.add") {
+    const parsed = parseDemoBoardUrl(String(d.url || d.board || ""));
+    const provider = d.provider || parsed?.provider;
+    const board = parsed?.board || String(d.board || "").trim();
+    const company =
+      String(d.company || "").trim() || parsed?.company || board;
+    if (!provider || !board)
+      throw Error(
+        "Provide a board slug or paste a Greenhouse/Lever/Ashby careers URL.",
+      );
+    if (
+      !n.sources.some(
+        (s) => s.provider === provider && s.board.toLowerCase() === board.toLowerCase(),
+      )
+    ) {
+      n.sources.push({
+        id: crypto.randomUUID(),
+        company,
+        provider,
+        board,
+        enabled: true,
+        lastRun: null,
+        lastError: null,
+      });
+    }
+  }
+  if (action === "source.suggest") {
+    const have = new Set(
+      n.sources.map((s) => `${s.provider}:${s.board}`.toLowerCase()),
+    );
+    const pool = DEMO_AI_SOURCES.filter(
+      (s) => !have.has(`${s.provider}:${s.board}`.toLowerCase()),
+    ).slice(0, d.count || 10);
+    for (const source of pool) {
+      n.sources.push({
+        ...source,
+        id: crypto.randomUUID(),
+        enabled: true,
+        lastRun: null,
+        lastError: null,
+      });
+    }
+    (n as any).__lastSourceSuggest = { added: pool, count: pool.length };
+  }
   if (action === "source.toggle")
     n.sources = n.sources.map((x) =>
       x.id === d.id ? { ...x, enabled: !x.enabled } : x,

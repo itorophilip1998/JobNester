@@ -57,6 +57,15 @@ import {
 import { localAsset } from "../assets/assets.js";
 import { randomBytes } from "node:crypto";
 import { apiOrigin } from "../../config/index.js";
+import {
+  CURATED_BOARDS,
+  STARTER_SOURCES,
+  boardsNotIn,
+  parseBoardUrl,
+  toCrawlSource,
+  uniqueBoards,
+  type BoardSpec,
+} from "../../boards/board-sources.js";
 
 function assetIdFromUrl(url: string) {
   const m = String(url || "").match(/\/api\/public\/assets\/([a-f0-9-]{36})/i);
@@ -68,20 +77,7 @@ const geminiModel = z
     message: `Model must be one of: ${ALLOWED_GEMINI_MODELS.join(", ")}`,
   });
 const aiProvider = z.enum(AI_PROVIDERS);
-const STARTER_SOURCES: {
-  company: string;
-  provider: "greenhouse" | "lever" | "ashby";
-  board: string;
-}[] = [
-  { company: "Stripe", provider: "greenhouse", board: "stripe" },
-  { company: "Airbnb", provider: "greenhouse", board: "airbnb" },
-  { company: "Discord", provider: "greenhouse", board: "discord" },
-  { company: "Cloudflare", provider: "greenhouse", board: "cloudflare" },
-  { company: "Anthropic", provider: "ashby", board: "anthropic" },
-  { company: "Notion", provider: "ashby", board: "notion" },
-  { company: "Linear", provider: "ashby", board: "linear" },
-  { company: "Vercel", provider: "ashby", board: "vercel" },
-];
+
 async function ensureStarterSources() {
   const count = await db.source.count();
   if (count > 0) return false;
@@ -95,6 +91,117 @@ async function ensureStarterSources() {
     });
   }
   return true;
+}
+
+async function upsertBoardSpecs(
+  specs: BoardSpec[],
+  enabled = true,
+): Promise<BoardSpec[]> {
+  const added: BoardSpec[] = [];
+  for (const source of uniqueBoards(specs)) {
+    const existing = await db.source.findUnique({
+      where: {
+        provider_board: { provider: source.provider, board: source.board },
+      },
+    });
+    if (existing) {
+      if (enabled && !existing.enabled) {
+        await db.source.update({
+          where: { id: existing.id },
+          data: { enabled: true, company: source.company },
+        });
+        added.push(source);
+      }
+      continue;
+    }
+    await db.source.create({ data: { ...source, enabled } });
+    added.push(source);
+  }
+  return added;
+}
+
+/** Enabled DB sources plus curated/AI boards so Discover can search beyond the user’s list. */
+async function sourcesForDiscoveryCrawl(opts: {
+  title?: string;
+  prompt?: string;
+  expandWithAi?: boolean;
+  extraLimit?: number;
+}): Promise<{ sources: Source[]; expanded: BoardSpec[] }> {
+  const rows = await db.source.findMany();
+  const enabled = rows.filter((s) => s.enabled);
+  const mappedEnabled = enabled.map(
+    (s) =>
+      ({
+        id: s.id,
+        provider: s.provider as Source["provider"],
+        board: s.board,
+        company: s.company,
+        enabled: s.enabled,
+        lastRun: s.lastRun?.toISOString() || null,
+        lastError: s.lastError,
+      }) satisfies Source,
+  );
+
+  const have = rows.map((s) => ({
+    provider: s.provider,
+    board: s.board,
+  }));
+  const extraLimit = opts.extraLimit ?? 12;
+  let expanded = boardsNotIn(CURATED_BOARDS, have, extraLimit);
+
+  // Optional AI expansion (Settings uses this; Discover crawl stays curated-fast).
+  if (opts.expandWithAi) {
+    try {
+      const suggested = await aiRequest(
+        "/v1/jobs/suggest-sources",
+        {
+          count: extraLimit,
+          title: opts.title || "",
+          prompt: opts.prompt || "",
+          exclude: [
+            ...have,
+            ...expanded.map((e) => ({
+              provider: e.provider,
+              board: e.board,
+            })),
+          ],
+          useAi: true,
+        },
+        z.object({
+          sources: z.array(
+            z.object({
+              company: z.string(),
+              provider: z.enum(["greenhouse", "lever", "ashby"]),
+              board: z.string(),
+              url: z.string().optional(),
+            }),
+          ),
+          method: z.string().optional(),
+        }),
+      );
+      const aiSpecs = (suggested.sources || []).map((s) => ({
+        company: s.company,
+        provider: s.provider,
+        board: s.board,
+      }));
+      expanded = uniqueBoards([
+        ...expanded,
+        ...boardsNotIn(aiSpecs, [...have, ...expanded], extraLimit),
+      ]).slice(0, extraLimit);
+    } catch {
+      /* curated extras stand */
+    }
+  }
+
+  // Persist expanded boards so Settings shows them and future scans can use them.
+  if (expanded.length) await upsertBoardSpecs(expanded, true);
+
+  const ephemeral = expanded.map((spec) => toCrawlSource(spec));
+  const byKey = new Map<string, Source>();
+  for (const s of [...mappedEnabled, ...ephemeral]) {
+    byKey.set(`${s.provider}:${s.board}`.toLowerCase(), s);
+  }
+  return { sources: [...byKey.values()], expanded };
 }
 export { db, json } from "../../common/prisma.js";
 export { queue } from "../../common/queue.js";
@@ -490,10 +597,47 @@ const schemas: Record<string, z.ZodType> = {
       }
     }),
   "ai.credentials.clear": z.object({}),
-  "source.add": z.object({
-    company: short,
-    provider: z.enum(["greenhouse", "lever", "ashby"]),
-    board: z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/),
+  "source.add": z
+    .object({
+      company: z.string().trim().max(200).default(""),
+      provider: z.preprocess(
+        (v) => (v === "" || v == null ? undefined : v),
+        z.enum(["greenhouse", "lever", "ashby"]).optional(),
+      ),
+      board: z.string().trim().max(500).default(""),
+      url: z.string().trim().max(2000).default(""),
+    })
+    .superRefine((d, ctx) => {
+      const fromUrl = d.url ? parseBoardUrl(d.url) : null;
+      const fromBoard =
+        d.board && (d.board.includes("/") || d.board.includes("://"))
+          ? parseBoardUrl(d.board)
+          : null;
+      const board =
+        fromUrl?.board ||
+        fromBoard?.board ||
+        String(d.board || "").replace(/^.*\//, "");
+      const provider = d.provider || fromUrl?.provider || fromBoard?.provider;
+      if (!provider) {
+        ctx.addIssue({
+          code: "custom",
+          message: "Pick a provider or paste a Greenhouse/Lever/Ashby board URL.",
+          path: ["provider"],
+        });
+      }
+      if (!/^[a-zA-Z0-9_-]{1,100}$/.test(board)) {
+        ctx.addIssue({
+          code: "custom",
+          message:
+            "Board slug is required (or paste a careers board URL).",
+          path: ["board"],
+        });
+      }
+    }),
+  "source.suggest": z.object({
+    count: z.number().int().min(1).max(20).default(10),
+    title: z.string().trim().max(200).default(""),
+    prompt: z.string().trim().max(2000).default(""),
   }),
   "source.toggle": z.object({ id }),
   "recruiter.save": z.object({
@@ -1378,12 +1522,94 @@ export class AppService {
         break;
       }
       case "source.add": {
+        const fromUrl = d.url ? parseBoardUrl(d.url) : null;
+        const fromBoardField =
+          d.board && (d.board.includes("/") || d.board.includes("://"))
+            ? parseBoardUrl(d.board)
+            : null;
+        const provider =
+          d.provider || fromUrl?.provider || fromBoardField?.provider;
+        const board =
+          (fromUrl || fromBoardField)?.board ||
+          String(d.board || "")
+            .trim()
+            .replace(/^.*\//, "");
+        const company =
+          (d.company || "").trim() ||
+          fromUrl?.company ||
+          fromBoardField?.company ||
+          board;
+        if (
+          !provider ||
+          !/^[a-zA-Z0-9_-]{1,100}$/.test(board) ||
+          !company
+        ) {
+          throw new BadRequestException(
+            "Provide a company plus board slug, or paste a Greenhouse/Lever/Ashby careers URL.",
+          );
+        }
         await db.source.upsert({
-          where: { provider_board: { provider: d.provider, board: d.board } },
-          update: { company: d.company, enabled: true },
-          create: d,
+          where: { provider_board: { provider, board } },
+          update: { company, enabled: true },
+          create: { company, provider, board, enabled: true },
         });
         break;
+      }
+      case "source.suggest": {
+        const existing = await db.source.findMany({
+          select: { provider: true, board: true },
+        });
+        let specs: BoardSpec[] = [];
+        let method = "curated";
+        try {
+          const suggested = await aiRequest(
+            "/v1/jobs/suggest-sources",
+            {
+              count: d.count || 10,
+              title:
+                d.title ||
+                (o.settings as unknown as Settings).discoveryTitle ||
+                "",
+              prompt:
+                d.prompt ||
+                (o.settings as unknown as Settings).discoveryPrompt ||
+                "",
+              exclude: existing,
+              useAi: true,
+            },
+            z.object({
+              sources: z.array(
+                z.object({
+                  company: z.string(),
+                  provider: z.enum(["greenhouse", "lever", "ashby"]),
+                  board: z.string(),
+                  url: z.string().optional(),
+                }),
+              ),
+              method: z.string().optional(),
+            }),
+          );
+          specs = (suggested.sources || []).map((s) => ({
+            company: s.company,
+            provider: s.provider,
+            board: s.board,
+          }));
+          method = suggested.method || "ai";
+        } catch {
+          specs = boardsNotIn(CURATED_BOARDS, existing, d.count || 10);
+          method = "curated-fallback";
+        }
+        if (!specs.length) {
+          specs = boardsNotIn(CURATED_BOARDS, existing, d.count || 10);
+          method = "curated-fallback";
+        }
+        const added = await upsertBoardSpecs(specs, true);
+        return {
+          ok: true,
+          added,
+          count: added.length,
+          method,
+        };
       }
       case "source.toggle": {
         const source = await db.source.findUniqueOrThrow({
@@ -1868,20 +2094,17 @@ export class AppService {
           },
         });
         const seededSources = await ensureStarterSources();
-        const sources = (
-          await db.source.findMany({ where: { enabled: true } })
-        ).map(
-          (s) =>
-            ({
-              id: s.id,
-              provider: s.provider as Source["provider"],
-              board: s.board,
-              company: s.company,
-              enabled: s.enabled,
-              lastRun: s.lastRun?.toISOString() || null,
-              lastError: s.lastError,
-            }) satisfies Source,
-        );
+        const { sources, expanded } = await sourcesForDiscoveryCrawl({
+          title,
+          prompt: d.prompt || "",
+          expandWithAi: false,
+          extraLimit: 16,
+        });
+        if (!sources.length) {
+          throw new BadRequestException(
+            "No employer sources available. Add boards in Settings or generate AI sources.",
+          );
+        }
         const existingJobs = await db.job.findMany({
           select: { url: true, payload: true },
           take: 5000,
@@ -1916,6 +2139,7 @@ export class AppService {
               cleaned: result.cleaned,
               returned: result.jobs.length,
               seededSources,
+              expandedSources: expanded.length,
               sourceErrors: result.sourceErrors,
             }),
           },
@@ -1929,6 +2153,7 @@ export class AppService {
           jobs: result.jobs,
           sourceErrors: result.sourceErrors,
           seededSources,
+          expandedSources: expanded,
         };
       }
       case "discovery.keep": {
@@ -2068,6 +2293,13 @@ export class AppService {
 
         const profile = o.profile as unknown as Profile;
         const seededSources = await ensureStarterSources();
+        // Expand beyond current enabled list so search is not stuck on starters.
+        await sourcesForDiscoveryCrawl({
+          title,
+          prompt: d.prompt || "",
+          expandWithAi: false,
+          extraLimit: 12,
+        });
         let taskId: string | undefined;
         let scanning = false;
         let scanSkippedReason: string | undefined;
@@ -2076,7 +2308,7 @@ export class AppService {
         });
         if (!enabledSources) {
           scanSkippedReason =
-            "Add an enabled employer source in Settings so Discover can scan boards.";
+            "Add an enabled employer source in Settings, or Generate 10 with AI.";
         } else {
           try {
             const task = await this.task("scan");

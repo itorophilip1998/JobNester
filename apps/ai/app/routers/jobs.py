@@ -5,6 +5,7 @@ from app.deps import authorize
 from app.schemas.common import AiCreds
 from app.services.job_fit import job_fit
 from app.services.search_intent import search_intent
+from app.services.suggest_sources import suggest_sources
 
 router = APIRouter(prefix="/v1/jobs", dependencies=[Depends(authorize)])
 
@@ -19,6 +20,14 @@ class SearchIntentRequest(AiCreds):
     prompt: str = Field(default="", max_length=4000)
     title: str = Field(default="Full Stack Engineer", max_length=200)
     workplace: str = Field(default="remote", max_length=20)
+    useAi: bool = True
+
+
+class SuggestSourcesRequest(AiCreds):
+    count: int = Field(default=10, ge=1, le=20)
+    title: str = Field(default="", max_length=200)
+    prompt: str = Field(default="", max_length=2000)
+    exclude: list[dict] = Field(default_factory=list)
     useAi: bool = True
 
 
@@ -45,3 +54,8 @@ async def intent(data: SearchIntentRequest):
         model=data.model,
         provider=data.provider,
     )
+
+
+@router.post("/suggest-sources")
+async def sources(data: SuggestSourcesRequest):
+    return await suggest_sources(data.model_dump())
