@@ -2,6 +2,7 @@
 import { apiFetch, connectIntegration } from "../api-client";
 import { MasterCvStudio } from "../features/cv/MasterCvStudio";
 import { DiscoverJobs } from "../features/jobs/DiscoverJobs";
+import { MatchingSkills } from "./MatchingSkills";
 import {
   useAppAuth,
   LoginControl,
@@ -70,13 +71,17 @@ import {
   type Profile,
   type Portfolio,
   type CareerMode,
+  type WorkplaceType,
   AI_PROVIDERS,
+  DISCOVER_TITLE_PRESETS,
   modelsForProvider,
   defaultModelForProvider,
   isAiProvider,
   type AiProvider,
   emptyState,
+  canConfirmProfile,
   matchAll,
+  scoreAtsFit,
   composeResume,
   applyTransition,
   stages,
@@ -293,6 +298,10 @@ export default function Workspace({
   const [modal, setModal] = useState<string | null>(null);
   const [selected, setSelected] = useState<Job | null>(null);
   const [selectedResume, setSelectedResume] = useState<Resume | null>(null);
+  const selectedStudioDraftId = selected
+    ? s.applications.find((application) => application.jobId === selected.id)?.studioDraftId ||
+      s.studioDrafts.find((draft) => draft.jobId === selected.id)?.id
+    : undefined;
   const [selectedRecruiter, setSelectedRecruiter] = useState<
     AppState["recruiters"][number] | null
   >(null);
@@ -389,11 +398,26 @@ export default function Workspace({
     setBusy(true);
     try {
       if (DEMO) {
+        if (action === "studio.draft.open") {
+          const state = stateRef.current;
+          const draft = state.studioDrafts.find((entry) => entry.id === data.draftId);
+          if (!draft) throw Error("Resume draft not found.");
+          return {
+            draft,
+            versions: draft.jobId ? state.studioDrafts
+              .filter((entry) => entry.jobId === draft.jobId)
+              .map(({ id, createdAt }) => ({ id, createdAt })) : [],
+            atsFit: scoreAtsFit(draft.plainText, draft.jdText, draft.boldTerms),
+          };
+        }
+        if (action === "studio.batch.status") return { batch: stateRef.current.studioBatch || null };
         const next = demoAction(stateRef.current, action, data);
         stateRef.current = next;
         localStorage.setItem(storageKey, JSON.stringify(next));
         setS(next);
         if (success) notify(success);
+        if (action === "studio.batch.start" || action === "studio.batch.retry")
+          return { batch: next.studioBatch };
         if (action === "discovery.crawl") {
           const { rankDiscoverJobs } = await import("@jobnester/core");
           const applied = new Set(
@@ -417,6 +441,7 @@ export default function Workspace({
               ...j,
               crawlKey: `${j.source}:${j.sourceId}`,
               alreadySaved: next.applications.some((a) => a.jobId === j.id),
+              studioDraftId: next.studioDrafts.find((draft) => draft.jobId === j.id)?.id,
             })),
             sourceErrors: [],
           };
@@ -459,8 +484,46 @@ export default function Workspace({
           return { ok: true, item: (next as any).__lastLibraryItem };
         if (action === "studio.jd.scrape")
           return { ok: true, ...(next as any).__lastScrape };
-        if (action === "studio.enrich" || action === "studio.publish")
+        if (action === "studio.enrich")
+          return {
+            ok: true,
+            draft: (next as any).__lastStudioDraft,
+            atsFit: (next as any).__lastStudioAtsFit,
+          };
+        if (action === "studio.publish")
           return { ok: true, draft: (next as any).__lastStudioDraft };
+        if (action === "studio.updateDraft")
+          return {
+            ok: true,
+            draft: (next as any).__lastStudioDraft,
+            atsFit: (next as any).__lastStudioAtsFit,
+          };
+        if (action === "studio.editChat")
+          return {
+            ok: true,
+            draft: (next as any).__lastStudioDraft,
+            reply: (next as any).__lastStudioEditReply,
+            atsFit: (next as any).__lastStudioAtsFit,
+          };
+        if (action === "source.suggest")
+          return {
+            ok: true,
+            ...((next as any).__lastSourceSuggest || { added: [], count: 0 }),
+          };
+        if (action === "source.resolve")
+          return {
+            ok: true,
+            ...((next as any).__lastSourceResolve || {
+              sources: [],
+              note: "",
+              method: "error",
+            }),
+          };
+        if (action === "source.add")
+          return {
+            ok: true,
+            ...((next as any).__lastSourceAdd || { added: [], count: 0 }),
+          };
         return { ok: true };
       }
       const r = await apiFetch(`${API}/api/actions/${action}`, {
@@ -1474,6 +1537,13 @@ export default function Workspace({
           description={`${selected.company} · ${selected.title}`}
           onClose={() => setModal(null)}
         >
+          {selectedStudioDraftId && (
+            <p className="studio-application-resume">
+              <a className="btn secondary small" href={`/studio?draft=${encodeURIComponent(selectedStudioDraftId)}`}>
+                View Studio resume
+              </a>
+            </p>
+          )}
           <ApplicationForm
             app={s.applications.find((a) => a.jobId === selected.id)}
             job={selected}
@@ -1695,6 +1765,7 @@ function ProfileForm({
   const [p, setP] = useState(structuredClone(profile));
   const [raw, setRaw] = useState("");
   const [uploading, setUploading] = useState(false);
+  const canConfirm = canConfirmProfile(p);
   async function upload(file: File) {
     if (DEMO) {
       notify(
@@ -1728,42 +1799,25 @@ function ProfileForm({
       className="form-stack"
       onSubmit={(e) => {
         e.preventDefault();
-        if (!p.country.trim()) {
-          notify("Enter your actual work country.");
-          return;
-        }
-        if (
-          p.confirmed &&
-          (!p.evidence.length ||
-            p.evidence.some(
-              (x) => !x.text.trim() || !x.company.trim() || !x.role.trim(),
-            ))
-        ) {
-          notify(
-            "Add complete experience records before confirming your profile.",
-          );
-          return;
-        }
+        const timezone = p.timezone.trim() || "UTC";
         try {
-          new Intl.DateTimeFormat("en", { timeZone: p.timezone });
+          new Intl.DateTimeFormat("en", { timeZone: timezone });
         } catch {
           notify("Enter a valid timezone such as Europe/London.");
           return;
         }
-        onSave(p);
+        onSave({ ...p, timezone, confirmed: p.confirmed && canConfirm });
       }}
     >
       <div className="form-grid">
         <Field label="Full name">
           <input
-            required
             value={p.name}
             onChange={(e) => setP({ ...p, name: e.target.value })}
           />
         </Field>
         <Field label="Professional headline">
           <input
-            required
             value={p.headline}
             onChange={(e) => setP({ ...p, headline: e.target.value })}
           />
@@ -1791,18 +1845,16 @@ function ProfileForm({
         </Field>
         <Field
           label="Actual work country"
-          hint="Use your country of residence, not the employer’s country."
+          hint="Use your country of residence to check job eligibility."
         >
           <input
-            required
             placeholder="e.g. Canada"
             value={p.country}
             onChange={(e) => setP({ ...p, country: e.target.value })}
           />
         </Field>
-        <Field label="Timezone">
+        <Field label="Timezone" hint="Scheduled scans use UTC if left blank.">
           <input
-            required
             value={p.timezone}
             placeholder="Europe/London"
             onChange={(e) => setP({ ...p, timezone: e.target.value })}
@@ -1953,7 +2005,6 @@ function ProfileForm({
                 }
               >
                 <input
-                  required
                   value={record[key]}
                   onChange={(e) =>
                     setP({
@@ -1972,7 +2023,6 @@ function ProfileForm({
           </div>
           <Field label="Verified achievement or responsibility">
             <textarea
-              required
               rows={3}
               value={record.text}
               onChange={(e) =>
@@ -1991,12 +2041,20 @@ function ProfileForm({
       <label className="checkbox confirmation">
         <input
           type="checkbox"
-          checked={p.confirmed}
+          checked={p.confirmed && canConfirm}
+          disabled={!canConfirm}
           onChange={(e) => setP({ ...p, confirmed: e.target.checked })}
         />
         I have reviewed these facts. They accurately represent my professional
         experience.
       </label>
+      {!canConfirm && (
+        <p className="fine-print">
+          You can save now. To confirm your experience for CV generation, add
+          your name and complete each experience’s company, job title, and
+          achievement or responsibility.
+        </p>
+      )}
       <Button type="submit">
         <Check size={15} />
         Save profile & refresh matches
@@ -2144,16 +2202,34 @@ function SettingsPanel({
   notify: (s: string) => void;
   onProfile: () => void;
 }) {
+  const SOURCE_PAGE = 10;
   const [settings, setSettings] = useState(s.settings);
   const [apiKey, setApiKey] = useState("");
   const [aiConfigured, setAiConfigured] = useState(!!s.aiConfigured);
   const [modeId, setModeId] = useState(s.modes[0]?.id || "fullstack");
   const m = s.modes.find((x) => x.id === modeId);
   const [editingMode, setEditingMode] = useState<CareerMode | null>(null);
+  const [sourceVisible, setSourceVisible] = useState(SOURCE_PAGE);
+  const [editedDefaultRole, setEditedDefaultRole] = useState<string>();
+  const [editedDefaultType, setEditedDefaultType] = useState<WorkplaceType>();
+  const defaultRole =
+    editedDefaultRole ??
+    (s.settings.discoveryDefaultTitle ||
+      s.settings.discoveryTitle ||
+      DISCOVER_TITLE_PRESETS[0]);
+  const defaultType =
+    editedDefaultType ??
+    s.settings.discoveryDefaultWorkplace ??
+    s.settings.discoveryWorkplace ??
+    "remote";
   useEffect(() => {
     setSettings(s.settings);
     setAiConfigured(!!s.aiConfigured);
   }, [s.settings, s.aiConfigured]);
+
+  useEffect(() => {
+    setSourceVisible((n) => Math.min(Math.max(SOURCE_PAGE, n), s.sources.length || SOURCE_PAGE));
+  }, [s.sources.length]);
   const aiProvider: AiProvider = isAiProvider(String(settings.aiProvider))
     ? (settings.aiProvider as AiProvider)
     : "gemini";
@@ -2303,11 +2379,51 @@ function SettingsPanel({
           </div>
           <form
             className="form-stack"
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
-              act("settings.save", settings, "Discovery preferences saved");
+              const saved = await act(
+                "settings.save",
+                {
+                  ...settings,
+                  discoveryDefaultTitle:
+                    defaultRole.trim() || DISCOVER_TITLE_PRESETS[0],
+                  discoveryDefaultWorkplace: defaultType,
+                },
+                "Discovery preferences saved",
+              );
+              if (saved) {
+                setEditedDefaultRole(undefined);
+                setEditedDefaultType(undefined);
+              }
             }}
           >
+            <div className="form-grid">
+              <Field label="Default job role">
+                <input
+                  list="discovery-role-options"
+                  maxLength={200}
+                  value={defaultRole}
+                  onChange={(e) => setEditedDefaultRole(e.target.value)}
+                />
+              </Field>
+              <datalist id="discovery-role-options">
+                {DISCOVER_TITLE_PRESETS.map((role) => (
+                  <option key={role} value={role} />
+                ))}
+              </datalist>
+              <Field label="Default job type">
+                <select
+                  value={defaultType}
+                  onChange={(e) =>
+                    setEditedDefaultType(e.target.value as WorkplaceType)
+                  }
+                >
+                  <option value="remote">Remote</option>
+                  <option value="hybrid">Hybrid</option>
+                  <option value="onsite">Onsite</option>
+                </select>
+              </Field>
+            </div>
             <div className="form-grid">
               <Field label="Daily collection target">
                 <select
@@ -2366,11 +2482,37 @@ function SettingsPanel({
           <div className="panel-header">
             <div>
               <h2>Employer sources</h2>
-              <p>Add known employer boards to grow your discovery coverage.</p>
+              <p>
+                Add boards by URL or slug — or generate the next 10 with AI.
+                Discover also searches beyond your enabled list.
+              </p>
             </div>
-            <Building2 size={19} />
+            <div className="discover-results-actions">
+              <Button
+                small
+                secondary
+                disabled={busy}
+                onClick={async () => {
+                  const result = await act("source.suggest", {
+                    count: 10,
+                    title: s.settings.discoveryTitle || "",
+                    prompt: s.settings.discoveryPrompt || "",
+                  });
+                  if (result?.count)
+                    notify(
+                      `Added ${result.count} employer source${result.count === 1 ? "" : "s"}`,
+                    );
+                  else if (result)
+                    notify("No new boards left to suggest — try pasting a URL.");
+                }}
+              >
+                <Sparkles size={14} />
+                Generate 10 with AI
+              </Button>
+              <Building2 size={19} />
+            </div>
           </div>
-          {s.sources.map((source) => (
+          {s.sources.slice(0, sourceVisible).map((source) => (
             <div className="source-row" key={source.id}>
               <span className="mini-company">{initials(source.company)}</span>
               <div>
@@ -2395,48 +2537,157 @@ function SettingsPanel({
               </button>
             </div>
           ))}
+          {s.sources.length > SOURCE_PAGE && (
+            <div className="source-pagination">
+              <span>
+                Showing {Math.min(sourceVisible, s.sources.length)} of{" "}
+                {s.sources.length}
+              </span>
+              <div className="source-pagination-actions">
+                {sourceVisible < s.sources.length && (
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() =>
+                      setSourceVisible((n) =>
+                        Math.min(n + SOURCE_PAGE, s.sources.length),
+                      )
+                    }
+                  >
+                    View more
+                    {s.sources.length - sourceVisible > SOURCE_PAGE
+                      ? ` (+${SOURCE_PAGE})`
+                      : ` (+${s.sources.length - sourceVisible})`}
+                  </button>
+                )}
+                {sourceVisible > SOURCE_PAGE && (
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => setSourceVisible(SOURCE_PAGE)}
+                  >
+                    Show less
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
           <form
+            id="source-add-form"
             className="form-stack source-form"
             onSubmit={async (e) => {
               e.preventDefault();
               const form = e.currentTarget;
-              if (
-                await act(
-                  "source.add",
-                  Object.fromEntries(new FormData(form)),
-                  "Employer source added",
-                )
-              )
+              const data = Object.fromEntries(new FormData(form));
+              const result = await act("source.add", data);
+              if (!result) return;
+              const count = Number(result.count || 0);
+              if (count > 0) {
+                notify(
+                  result.note
+                    ? `${result.note} (${count} added)`
+                    : `Added ${count} employer source${count === 1 ? "" : "s"}`,
+                );
                 form.reset();
+              } else {
+                notify(
+                  result.note ||
+                    "Could not create a source from that input.",
+                );
+              }
             }}
           >
-            <div className="form-grid">
-              <Field label="Company">
-                <input name="company" placeholder="Acme" required />
-              </Field>
-              <Field label="Provider">
-                <select name="provider">
-                  <option value="greenhouse">Greenhouse</option>
-                  <option value="lever">Lever</option>
-                  <option value="ashby">Ashby</option>
-                </select>
-              </Field>
-            </div>
             <Field
-              label="Board identifier"
-              hint="The company’s board token/slug from its ATS careers URL."
+              label="Job or careers URL"
+              hint="Paste any link (Greenhouse, LinkedIn, Indeed, Jobright, company careers). We’ll auto-pick and fix a crawlable source."
             >
               <input
-                name="board"
-                required
-                pattern="[a-zA-Z0-9_-]+"
-                placeholder="acme"
+                name="url"
+                placeholder="https://job-boards.greenhouse.io/… or linkedin.com/jobs/…"
               />
             </Field>
-            <Button secondary type="submit" small>
-              <Plus size={14} />
-              Add source
-            </Button>
+            <div className="source-form-actions">
+              <Button
+                type="button"
+                small
+                secondary
+                disabled={busy}
+                onClick={async () => {
+                  const form = document.getElementById(
+                    "source-add-form",
+                  ) as HTMLFormElement | null;
+                  if (!form) return;
+                  const url = String(
+                    new FormData(form).get("url") || "",
+                  ).trim();
+                  if (!url) {
+                    notify("Paste a URL first, then Auto-pick.");
+                    return;
+                  }
+                  const result = await act("source.resolve", {
+                    url,
+                    title: s.settings.discoveryTitle || "",
+                  });
+                  if (!result?.sources?.length) {
+                    notify(
+                      result?.note ||
+                        "Couldn’t auto-pick from that URL.",
+                    );
+                    return;
+                  }
+                  const first = result.sources[0];
+                  const company = form.elements.namedItem(
+                    "company",
+                  ) as HTMLInputElement | null;
+                  const provider = form.elements.namedItem(
+                    "provider",
+                  ) as HTMLSelectElement | null;
+                  const board = form.elements.namedItem(
+                    "board",
+                  ) as HTMLInputElement | null;
+                  if (company) company.value = first.company || "";
+                  if (provider) provider.value = first.provider || "";
+                  if (board) board.value = first.board || "";
+                  notify(
+                    result.note ||
+                      `Auto-picked ${first.company} (${first.provider}/${first.board})`,
+                  );
+                }}
+              >
+                <Wand2 size={14} />
+                Auto-pick
+              </Button>
+              <Button secondary type="submit" small disabled={busy}>
+                <Plus size={14} />
+                Add source
+              </Button>
+            </div>
+            <details className="source-advanced">
+              <summary>Advanced (optional overrides)</summary>
+              <div className="form-grid">
+                <Field label="Company">
+                  <input name="company" placeholder="Optional override" />
+                </Field>
+                <Field label="Provider">
+                  <select name="provider" defaultValue="">
+                    <option value="">Auto</option>
+                    <option value="greenhouse">Greenhouse</option>
+                    <option value="lever">Lever</option>
+                    <option value="ashby">Ashby</option>
+                  </select>
+                </Field>
+              </div>
+              <Field
+                label="Board identifier"
+                hint="Only needed for manual adds — leave blank when using a URL."
+              >
+                <input
+                  name="board"
+                  pattern="[a-zA-Z0-9_-]*"
+                  placeholder="optional"
+                />
+              </Field>
+            </details>
           </form>
         </section>
         <section className="panel settings-section">
@@ -2484,20 +2735,18 @@ function SettingsPanel({
                   }
                 />
               </Field>
-              <Field label="Matching skills">
-                <input
-                  value={(editingMode || m).keywords.join(", ")}
-                  onChange={(e) =>
-                    setEditingMode({
-                      ...(editingMode || m),
-                      keywords: e.target.value
-                        .split(",")
-                        .map((t) => t.trim())
-                        .filter(Boolean),
-                    })
-                  }
-                />
-              </Field>
+              <MatchingSkills
+                key={m.id}
+                selected={(editingMode || m).keywords}
+                suggestions={[
+                  ...s.profile.skills,
+                  ...s.modes.flatMap((mode) => mode.keywords),
+                ]}
+                disabled={busy}
+                onChange={(keywords) =>
+                  setEditingMode({ ...(editingMode || m), keywords })
+                }
+              />
               <div className="form-grid">
                 {(["skills", "title", "evidence"] as const).map((k) => (
                   <Field key={k} label={`${k} weight (%)`}>
@@ -2530,7 +2779,7 @@ function SettingsPanel({
                 Weights must total 100. These affect fit scores, not
                 eligibility.
               </p>
-              <Button secondary type="submit" small>
+              <Button secondary type="submit" small disabled={busy}>
                 Save career mode
               </Button>
             </form>

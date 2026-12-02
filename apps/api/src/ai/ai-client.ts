@@ -55,7 +55,7 @@ export async function resolveOwnerAiCreds(): Promise<{
   const legacy =
     integration ||
     (await db.integration.findUnique({ where: { provider: "gemini" } }));
-  const settings = (owner?.settings || {}) as Settings;
+  const settings = (owner?.settings || {}) as unknown as Settings;
   let provider = resolveSettingsProvider(settings);
   let model = resolveSettingsModel(settings, provider);
   let apiKey: string | undefined;

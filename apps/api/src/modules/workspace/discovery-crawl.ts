@@ -1,4 +1,5 @@
 import {
+  DISCOVER_STUDIO_BATCH_LIMIT,
   fingerprint,
   jobWorkplace,
   matchAll,
@@ -37,7 +38,7 @@ export async function crawlBoards(opts: {
   sourceErrors: { company: string; message: string }[];
 }> {
   const perSource = opts.perSourceLimit ?? 40;
-  const resultLimit = opts.resultLimit ?? 40;
+  const resultLimit = opts.resultLimit ?? DISCOVER_STUDIO_BATCH_LIMIT;
   const sourceErrors: { company: string; message: string }[] = [];
   const cleaned: Job[] = [];
 

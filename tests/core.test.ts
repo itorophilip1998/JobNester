@@ -20,6 +20,7 @@ import {
   plainTextFromStructured,
   applyBoldTerms,
   markdownFromStructured,
+  tailorStudioResumeForJob,
   type Job,
   type Profile,
   type Application,
@@ -29,6 +30,7 @@ import {
   locationEligibility,
   descriptionSimilarity,
 } from "../apps/worker/src/collectors.js";
+import { resumeLayout, runText } from "../apps/api/src/documents/resume-layout.js";
 const profile: Profile = {
   ...emptyState().profile,
   name: "Test Engineer",
@@ -466,10 +468,84 @@ test("structured resume helpers preserve sections and bold terms", () => {
   const bolded = applyBoldTerms(doc, ["Mathematics"]);
   const md = markdownFromStructured(bolded);
   assert.match(md, /\*\*Mathematics\*\*/);
+  assert.match(
+    markdownFromStructured(applyBoldTerms(bolded, ["analytical engines"])),
+    /\*\*Mathematics\*\*/,
+  );
   assert.match(plainTextFromStructured(bolded), /Mathematics/);
+});
+test("PDF resume layout removes imported page labels and preserves list numbering and emphasis", () => {
+  const doc = structuredFromPlainText(
+    "Ada Lovelace | Engineer 1\nAda Lovelace\nEngineering Lead\nPROFESSIONAL EXPERIENCE\n" +
+      "Engineer | Jan 2024 - Present\nExample Company | Remote\n1. Built a Node.js API\n" +
+      "-- 1 of 2 --\nAda Lovelace | Engineer 2\nPROFESSIONAL EXPERIENCE (CONTINUED)\n" +
+      "Engineer | Continued\nExample Company\n2) Reduced latency\nwith caching.",
+  );
+  const blocks = resumeLayout(applyBoldTerms(doc, ["Node.js"]));
+  assert.deepEqual(blocks.map((block) => [block.kind, runText(block.runs)]), [
+    ["title", "ADA LOVELACE"],
+    ["subtitle", "ENGINEERING LEAD"],
+    ["heading", "PROFESSIONAL EXPERIENCE"],
+    ["role", "Engineer"],
+    ["employer", "Example Company | Remote"],
+    ["list", "Built a Node.js API"],
+    ["list", "Reduced latency with caching."],
+  ]);
+  assert.equal(
+    blocks.find((block) => block.kind === "role")?.right,
+    "Jan 2024 - Present",
+  );
+  assert.deepEqual(blocks.slice(-2).map((block) => block.marker), ["1.", "2)"]);
+  assert.ok(blocks[5].runs.some((run) => run.bold && run.text === "Node.js"));
 });
 test("emptyState includes resume library fields", () => {
   const s = emptyState();
   assert.ok(Array.isArray(s.resumeLibrary));
   assert.ok(Array.isArray(s.studioDrafts));
+});
+
+test("job-specific Studio tailoring ranks source bullets and ignores unsupported suggested claims", () => {
+  const source = structuredFromPlainText(
+    [
+      "Ada Lovelace",
+      "Software Engineer",
+      "SKILLS",
+      "PostgreSQL and Docker",
+      "ATS focus: AWS",
+      "EXPERIENCE",
+      "Backend Engineer | Jan 2020 - Present",
+      "Example Company | Remote",
+      "• Maintained Docker images",
+      "• Optimized PostgreSQL queries",
+      "Senior Engineer | Jan 2017 - Jan 2020",
+      "Prior Company | Remote",
+      "1. Planned an infrastructure upgrade",
+      "2. Created PostgreSQL dashboards",
+    ].join("\n"),
+  );
+  const suggested = structuredFromPlainText(
+    "Ada Lovelace\nEXPERIENCE\nBackend Engineer | Jan 2020 - Present\n" +
+      "• Operated AWS across production\n• Optimized PostgreSQL queries",
+  );
+  const result = tailorStudioResumeForJob(
+    source,
+    {
+      title: "Backend Engineer",
+      description:
+        "Backend Engineer needed for PostgreSQL and AWS. Manage production data services.",
+    },
+    suggested,
+  );
+  assert.match(result.plainText, /^Ada Lovelace\nBackend Engineer\n/);
+  assert.match(
+    result.plainText,
+    /Backend Engineer \| Jan 2020 - Present\nExample Company \| Remote\n• Optimized PostgreSQL queries\n• Maintained Docker images/,
+  );
+  assert.match(
+    result.plainText,
+    /1\. Planned an infrastructure upgrade\n2\. Created PostgreSQL dashboards/,
+  );
+  assert.doesNotMatch(result.plainText, /AWS/);
+  assert.ok(result.atsFit.missing.includes("AWS"));
+  assert.match(markdownFromStructured(result.structured), /\*\*PostgreSQL\*\*/);
 });

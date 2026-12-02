@@ -7,6 +7,8 @@ import { Prisma } from "@prisma/client";
 import { z } from "zod";
 import {
   emptyState,
+  DISCOVER_STUDIO_BATCH_LIMIT,
+  canConfirmProfile,
   matchAll,
   canonicalUrl,
   fingerprint,
@@ -38,13 +40,18 @@ import {
   applyBoldTerms,
   extractAtsKeywords,
   scoreAtsFit,
+  weaveAtsKeywords,
 } from "@jobnester/core";
 import { seal, unseal } from "../../common/security.js";
 import { db, json } from "../../common/prisma.js";
 import { queue } from "../../common/queue.js";
 import { aiRequest, ownerAiConfigured } from "../../ai/ai-client.js";
 import { crawlBoards } from "./discovery-crawl.js";
-import { scrapeJobDescription } from "../../documents/jd-scrape.js";
+import { getStudioBatch, retryStudioBatchItem, startStudioBatch, upsertDiscoveryJob } from "./studio-batches.js";
+import {
+  looksLikeLinkedInTeaser,
+  scrapeJobDescription,
+} from "../../documents/jd-scrape.js";
 import {
   extractCvFromBuffer,
   isPlaceholderResumeText,
@@ -52,6 +59,17 @@ import {
 import { localAsset } from "../assets/assets.js";
 import { randomBytes } from "node:crypto";
 import { apiOrigin } from "../../config/index.js";
+import {
+  CURATED_BOARDS,
+  STARTER_SOURCES,
+  boardsNotIn,
+  humanizeBoard,
+  isAggregatorHost,
+  parseBoardUrl,
+  toCrawlSource,
+  uniqueBoards,
+  type BoardSpec,
+} from "../../boards/board-sources.js";
 
 function assetIdFromUrl(url: string) {
   const m = String(url || "").match(/\/api\/public\/assets\/([a-f0-9-]{36})/i);
@@ -63,20 +81,7 @@ const geminiModel = z
     message: `Model must be one of: ${ALLOWED_GEMINI_MODELS.join(", ")}`,
   });
 const aiProvider = z.enum(AI_PROVIDERS);
-const STARTER_SOURCES: {
-  company: string;
-  provider: "greenhouse" | "lever" | "ashby";
-  board: string;
-}[] = [
-  { company: "Stripe", provider: "greenhouse", board: "stripe" },
-  { company: "Airbnb", provider: "greenhouse", board: "airbnb" },
-  { company: "Discord", provider: "greenhouse", board: "discord" },
-  { company: "Cloudflare", provider: "greenhouse", board: "cloudflare" },
-  { company: "Anthropic", provider: "ashby", board: "anthropic" },
-  { company: "Notion", provider: "ashby", board: "notion" },
-  { company: "Linear", provider: "ashby", board: "linear" },
-  { company: "Vercel", provider: "ashby", board: "vercel" },
-];
+
 async function ensureStarterSources() {
   const count = await db.source.count();
   if (count > 0) return false;
@@ -91,11 +96,123 @@ async function ensureStarterSources() {
   }
   return true;
 }
+
+async function upsertBoardSpecs(
+  specs: BoardSpec[],
+  enabled = true,
+): Promise<BoardSpec[]> {
+  const added: BoardSpec[] = [];
+  for (const source of uniqueBoards(specs)) {
+    const existing = await db.source.findUnique({
+      where: {
+        provider_board: { provider: source.provider, board: source.board },
+      },
+    });
+    if (existing) {
+      if (enabled && !existing.enabled) {
+        await db.source.update({
+          where: { id: existing.id },
+          data: { enabled: true, company: source.company },
+        });
+        added.push(source);
+      }
+      continue;
+    }
+    await db.source.create({ data: { ...source, enabled } });
+    added.push(source);
+  }
+  return added;
+}
+
+/** Enabled DB sources plus curated/AI boards so Discover can search beyond the user’s list. */
+async function sourcesForDiscoveryCrawl(opts: {
+  title?: string;
+  prompt?: string;
+  expandWithAi?: boolean;
+  extraLimit?: number;
+}): Promise<{ sources: Source[]; expanded: BoardSpec[] }> {
+  const rows = await db.source.findMany();
+  const enabled = rows.filter((s) => s.enabled);
+  const mappedEnabled = enabled.map(
+    (s) =>
+      ({
+        id: s.id,
+        provider: s.provider as Source["provider"],
+        board: s.board,
+        company: s.company,
+        enabled: s.enabled,
+        lastRun: s.lastRun?.toISOString() || null,
+        lastError: s.lastError,
+      }) satisfies Source,
+  );
+
+  const have = rows.map((s) => ({
+    provider: s.provider,
+    board: s.board,
+  }));
+  const extraLimit = opts.extraLimit ?? 12;
+  let expanded = boardsNotIn(CURATED_BOARDS, have, extraLimit);
+
+  // Optional AI expansion (Settings uses this; Discover crawl stays curated-fast).
+  if (opts.expandWithAi) {
+    try {
+      const suggested = await aiRequest(
+        "/v1/jobs/suggest-sources",
+        {
+          count: extraLimit,
+          title: opts.title || "",
+          prompt: opts.prompt || "",
+          exclude: [
+            ...have,
+            ...expanded.map((e) => ({
+              provider: e.provider,
+              board: e.board,
+            })),
+          ],
+          useAi: true,
+        },
+        z.object({
+          sources: z.array(
+            z.object({
+              company: z.string(),
+              provider: z.enum(["greenhouse", "lever", "ashby"]),
+              board: z.string(),
+              url: z.string().optional(),
+            }),
+          ),
+          method: z.string().optional(),
+        }),
+      );
+      const aiSpecs = (suggested.sources || []).map((s) => ({
+        company: s.company,
+        provider: s.provider,
+        board: s.board,
+      }));
+      expanded = uniqueBoards([
+        ...expanded,
+        ...boardsNotIn(aiSpecs, [...have, ...expanded], extraLimit),
+      ]).slice(0, extraLimit);
+    } catch {
+      /* curated extras stand */
+    }
+  }
+
+  // Persist expanded boards so Settings shows them and future scans can use them.
+  if (expanded.length) await upsertBoardSpecs(expanded, true);
+
+  const ephemeral = expanded.map((spec) => toCrawlSource(spec));
+  const byKey = new Map<string, Source>();
+  for (const s of [...mappedEnabled, ...ephemeral]) {
+    byKey.set(`${s.provider}:${s.board}`.toLowerCase(), s);
+  }
+  return { sources: [...byKey.values()], expanded };
+}
 export { db, json } from "../../common/prisma.js";
 export { queue } from "../../common/queue.js";
 const postedWithin = z.enum(["any", "24h", "3d", "7d", "30d"]);
 const id = z.string().min(1).max(200);
-const short = z.string().trim().min(1).max(200);
+const profileText = z.string().trim().max(200);
+const short = profileText.min(1);
 const optional = z.string().max(5000).default("");
 const httpUrl = z
   .url()
@@ -113,20 +230,24 @@ const evidence = z.object({
   end: short,
   text: z.string().trim().min(1).max(10000),
 });
-const timezone = z.string().refine((s) => {
-  try {
-    new Intl.DateTimeFormat("en", { timeZone: s });
-    return true;
-  } catch {
-    return false;
-  }
-}, "Invalid timezone");
+const timezone = z
+  .string()
+  .trim()
+  .transform((value) => value || "UTC")
+  .refine((s) => {
+    try {
+      new Intl.DateTimeFormat("en", { timeZone: s });
+      return true;
+    } catch {
+      return false;
+    }
+  }, "Invalid timezone");
 const country = z
   .string()
   .trim()
-  .min(2)
   .max(100)
   .refine((s) => {
+    if (!s) return true;
     const regions = new Intl.DisplayNames(["en"], { type: "region" });
     for (let a = 65; a <= 90; a++)
       for (let b = 65; b <= 90; b++) {
@@ -137,12 +258,22 @@ const country = z
   }, "Use the English country name, e.g. United Kingdom or Canada");
 export const profileSchema = z
   .object({
-    name: short,
-    headline: short,
+    name: profileText,
+    headline: profileText,
     country,
     timezone,
     skills: z.array(short).max(100),
-    evidence: z.array(evidence).max(100),
+    evidence: z
+      .array(
+        evidence.extend({
+          company: profileText,
+          role: profileText,
+          start: profileText,
+          end: profileText,
+          text: z.string().trim().max(10000),
+        }),
+      )
+      .max(100),
     confirmed: z.boolean(),
     salaryMin: z.number().min(0).max(10000000),
     employment: short,
@@ -153,8 +284,8 @@ export const profileSchema = z
     portfolioUrl: optionalUrl.optional(),
   })
   .refine(
-    (p) => !p.confirmed || p.evidence.length > 0,
-    "Confirmed profiles need at least one experience record",
+    (p) => !p.confirmed || canConfirmProfile(p),
+    "Confirming your profile requires a name and complete experience details",
   );
 const portfolioSection = z.enum([
   "work",
@@ -295,6 +426,26 @@ export function syncProfileFromPortfolio(
     confirmed: evidence.length ? true : profile.confirmed,
   };
 }
+const discoveryPosting = z.object({
+  company: short,
+  title: short,
+  location: z.string().max(200).default("Not specified"),
+  url: httpUrl,
+  description: z.string().max(50000),
+  remote: z.boolean().optional(),
+  workplaceType: z.enum(["remote", "hybrid", "onsite"]).optional(),
+  countries: z.array(z.string().max(100)).max(40).optional(),
+  worldwide: z.boolean().optional(),
+  salary: z.string().max(200).optional(),
+  salaryMin: z.number().nullable().optional(),
+  employment: z.string().max(100).optional(),
+  technologies: z.array(z.string().max(100)).max(100).optional(),
+  contactEmail: z.union([z.literal(""), z.email()]).nullable().optional(),
+  source: z.string().max(100),
+  sourceId: z.string().max(300),
+  postedAt: z.string().max(50).optional(),
+});
+
 const schemas: Record<string, z.ZodType> = {
   "profile.save": profileSchema,
   "mode.save": z.object({
@@ -302,7 +453,7 @@ const schemas: Record<string, z.ZodType> = {
     name: short,
     short,
     color: z.string().regex(/^#[a-fA-F0-9]{6}$/),
-    keywords: z.array(short).min(1).max(50),
+    keywords: z.array(short).max(50),
     titles: z.array(short).min(1).max(30),
     weights: z
       .object({
@@ -348,31 +499,21 @@ const schemas: Record<string, z.ZodType> = {
     modeId: id.optional(),
   }),
   "discovery.keep": z.object({
-    jobs: z
-      .array(
-        z.object({
-          company: short,
-          title: short,
-          location: z.string().max(200).default("Not specified"),
-          url: httpUrl,
-          description: z.string().min(10).max(50000),
-          remote: z.boolean().optional(),
-          workplaceType: z.enum(["remote", "hybrid", "onsite"]).optional(),
-          countries: z.array(z.string().max(100)).max(40).optional(),
-          worldwide: z.boolean().optional(),
-          salary: z.string().max(200).optional(),
-          salaryMin: z.number().nullable().optional(),
-          employment: z.string().max(100).optional(),
-          technologies: z.array(z.string().max(100)).max(100).optional(),
-          contactEmail: z.union([z.literal(""), z.email()]).nullable().optional(),
-          source: z.string().max(100),
-          sourceId: z.string().max(300),
-          postedAt: z.string().max(50).optional(),
-        }),
-      )
-      .min(1)
-      .max(25),
+    jobs: z.array(discoveryPosting).min(1).max(DISCOVER_STUDIO_BATCH_LIMIT),
   }),
+  "studio.batch.start": z.object({
+    requestId: z.uuid(),
+    libraryResumeId: id,
+    jobs: z.array(discoveryPosting).min(1).max(DISCOVER_STUDIO_BATCH_LIMIT),
+    regenerate: z.boolean().default(false),
+  }),
+  "studio.batch.status": z.object({ batchId: id.optional() }),
+  "studio.batch.retry": z.object({
+    itemId: id,
+    description: z.string().trim().min(80).max(50000).optional(),
+    regenerate: z.boolean().default(false),
+  }),
+  "studio.draft.open": z.object({ draftId: id }),
   "discovery.save": z.object({
     title: z.string().trim().min(1).max(200).default("Fullstack Engineer"),
     workplace: z.enum(["remote", "hybrid", "onsite"]).default("remote"),
@@ -427,6 +568,8 @@ const schemas: Record<string, z.ZodType> = {
     scanTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
     scanEnabled: z.boolean(),
     aiBudget: z.number().min(0).max(1000),
+    discoveryDefaultTitle: short.optional(),
+    discoveryDefaultWorkplace: z.enum(["remote", "hybrid", "onsite"]).optional(),
     discoveryTitle: z.string().max(200).optional(),
     discoveryWorkplace: z.enum(["remote", "hybrid", "onsite"]).optional(),
     discoveryPrompt: z.string().max(4000).optional(),
@@ -468,10 +611,32 @@ const schemas: Record<string, z.ZodType> = {
       }
     }),
   "ai.credentials.clear": z.object({}),
-  "source.add": z.object({
-    company: short,
-    provider: z.enum(["greenhouse", "lever", "ashby"]),
-    board: z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/),
+  "source.add": z
+    .object({
+      company: z.string().trim().max(200).default(""),
+      provider: z.preprocess(
+        (v) => (v === "" || v == null ? undefined : v),
+        z.enum(["greenhouse", "lever", "ashby"]).optional(),
+      ),
+      board: z.string().trim().max(500).default(""),
+      url: z.string().trim().max(2000).default(""),
+    })
+    .superRefine((d, ctx) => {
+      if (d.url.trim() || d.board.trim()) return;
+      ctx.addIssue({
+        code: "custom",
+        message: "Paste a careers/job URL, or provide a board slug.",
+        path: ["url"],
+      });
+    }),
+  "source.resolve": z.object({
+    url: z.string().trim().min(3).max(2000),
+    title: z.string().trim().max(200).default(""),
+  }),
+  "source.suggest": z.object({
+    count: z.number().int().min(1).max(20).default(10),
+    title: z.string().trim().max(200).default(""),
+    prompt: z.string().trim().max(2000).default(""),
   }),
   "source.toggle": z.object({ id }),
   "recruiter.save": z.object({
@@ -509,13 +674,21 @@ const schemas: Record<string, z.ZodType> = {
   }),
   "studio.publish": z.object({ draftId: id }),
   "studio.deleteDraft": z.object({ draftId: id }),
+  "studio.updateDraft": z.object({
+    draftId: id,
+    plainText: z.string().trim().min(40).max(200000),
+  }),
+  "studio.editChat": z.object({
+    draftId: id,
+    message: z.string().trim().min(2).max(4000),
+  }),
 };
 
 const resumeRun = z.object({
   text: z.string().max(5000),
   bold: z.boolean().optional(),
 });
-const structuredResumeSchema = z.object({
+export const structuredResumeSchema = z.object({
   title: z.string().max(200).optional(),
   sections: z
     .array(
@@ -556,6 +729,7 @@ function mapLibraryItem(row: {
 
 function mapStudioDraft(row: {
   id: string;
+  jobId: string | null;
   libraryResumeId: string | null;
   name: string;
   jdUrl: string;
@@ -577,6 +751,7 @@ function mapStudioDraft(row: {
     : [];
   return {
     id: row.id,
+    jobId: row.jobId,
     libraryResumeId: row.libraryResumeId,
     name: row.name,
     jdUrl: row.jdUrl,
@@ -744,7 +919,12 @@ export class AppService {
     ] = await Promise.all([
       db.job.findMany({ orderBy: { discoveredAt: "desc" }, take: 5000 }),
       db.application.findMany({
-        include: { events: { orderBy: { at: "asc" } } },
+        include: {
+          events: { orderBy: { at: "asc" } },
+          job: { select: {
+            studioDrafts: { orderBy: { createdAt: "desc" }, take: 1, select: { id: true } },
+          } },
+        },
       }),
       db.resume.findMany({ orderBy: { createdAt: "desc" } }),
       db.source.findMany(),
@@ -794,7 +974,12 @@ export class AppService {
         hidden: j.hidden,
         discoveredAt: j.discoveredAt.toISOString(),
       })),
-      applications: JSON.parse(JSON.stringify(apps)),
+      applications: JSON.parse(JSON.stringify(
+        apps.map(({ job, ...application }) => ({
+          ...application,
+          studioDraftId: job.studioDrafts[0]?.id ?? null,
+        })),
+      )),
       resumes: JSON.parse(JSON.stringify(resumes)),
       resumeLibrary: resumeLibrary.map(mapLibraryItem),
       studioDrafts: studioDrafts.map(mapStudioDraft),
@@ -1347,13 +1532,93 @@ export class AppService {
         });
         break;
       }
+      case "source.resolve": {
+        return this.resolveSourceUrl(
+          d.url,
+          d.title ||
+            (o.settings as unknown as Settings).discoveryTitle ||
+            "",
+        );
+      }
       case "source.add": {
-        await db.source.upsert({
-          where: { provider_board: { provider: d.provider, board: d.board } },
-          update: { company: d.company, enabled: true },
-          create: d,
+        const resolved = await this.resolveSourceSpecs({
+          url: d.url || "",
+          board: d.board || "",
+          provider: d.provider,
+          company: d.company || "",
+          title:
+            (o.settings as unknown as Settings).discoveryTitle || "",
         });
-        break;
+        if (!resolved.sources.length) {
+          throw new BadRequestException(
+            resolved.note ||
+              "Could not turn that into a crawlable employer source. Try a Greenhouse, Lever, or Ashby board URL.",
+          );
+        }
+        const added = await upsertBoardSpecs(resolved.sources, true);
+        return {
+          ok: true,
+          added,
+          count: added.length,
+          note: resolved.note,
+          method: resolved.method,
+        };
+      }
+      case "source.suggest": {
+        const existing = await db.source.findMany({
+          select: { provider: true, board: true },
+        });
+        let specs: BoardSpec[] = [];
+        let method = "curated";
+        try {
+          const suggested = await aiRequest(
+            "/v1/jobs/suggest-sources",
+            {
+              count: d.count || 10,
+              title:
+                d.title ||
+                (o.settings as unknown as Settings).discoveryTitle ||
+                "",
+              prompt:
+                d.prompt ||
+                (o.settings as unknown as Settings).discoveryPrompt ||
+                "",
+              exclude: existing,
+              useAi: true,
+            },
+            z.object({
+              sources: z.array(
+                z.object({
+                  company: z.string(),
+                  provider: z.enum(["greenhouse", "lever", "ashby"]),
+                  board: z.string(),
+                  url: z.string().optional(),
+                }),
+              ),
+              method: z.string().optional(),
+            }),
+          );
+          specs = (suggested.sources || []).map((s) => ({
+            company: s.company,
+            provider: s.provider,
+            board: s.board,
+          }));
+          method = suggested.method || "ai";
+        } catch {
+          specs = boardsNotIn(CURATED_BOARDS, existing, d.count || 10);
+          method = "curated-fallback";
+        }
+        if (!specs.length) {
+          specs = boardsNotIn(CURATED_BOARDS, existing, d.count || 10);
+          method = "curated-fallback";
+        }
+        const added = await upsertBoardSpecs(specs, true);
+        return {
+          ok: true,
+          added,
+          count: added.length,
+          method,
+        };
       }
       case "source.toggle": {
         const source = await db.source.findUniqueOrThrow({
@@ -1425,6 +1690,11 @@ export class AppService {
         break;
       }
       case "resumeLibrary.create": {
+        if (isPlaceholderResumeText(d.plainText)) {
+          throw new BadRequestException(
+            "That file doesn’t contain a readable resume. Upload your original PDF/DOCX/TXT, not a previous tailored export.",
+          );
+        }
         const structured = structuredFromPlainText(d.plainText);
         const makeDefault =
           !!d.makeDefault || (await db.resumeLibraryItem.count()) === 0;
@@ -1543,9 +1813,12 @@ export class AppService {
           jdText = scraped.description;
           jdUrl = scraped.url;
         }
-        if (jdText.length < 40)
+        if (
+          jdText.length < 80 ||
+          (/linkedin\.com/i.test(jdUrl) && looksLikeLinkedInTeaser(jdText))
+        )
           throw new BadRequestException(
-            "Scrape a JD URL or paste the job description.",
+            "Paste the full job description text (LinkedIn links often only return a short teaser).",
           );
         const sourceStructured = mapLibraryItem(library).structured;
         let enriched: StructuredResume = sourceStructured;
@@ -1607,36 +1880,36 @@ export class AppService {
             ? [`Emphasized ATS keywords: ${emphasis.slice(0, 8).join(", ")}`]
             : [];
         }
-        const plainText = plainTextFromStructured(enriched);
-        const atsFit = scoreAtsFit(plainText, jdText, emphasis);
-        // Optional AI refinement of the score when configured.
-        try {
-          const aiFit = await aiRequest(
-            "/v1/jobs/fit",
-            {
-              cvText: plainText,
-              job: {
-                title: "",
-                description: jdText,
-                technologies: atsFit.keywords.slice(0, 30),
-              },
-              useAi: true,
-            },
-            z.object({
-              score: z.number(),
-              reasons: z.array(z.string()).optional(),
-              gaps: z.array(z.string()).optional(),
-              strengths: z.array(z.string()).optional(),
-              method: z.string().optional(),
-            }),
+        // Score against curated JD keywords only (not noisy Title-Case chrome).
+        const atsKeywordsClean = extractAtsKeywords(jdText);
+        emphasis = Array.from(
+          new Map(
+            [...emphasis, ...atsKeywordsClean]
+              .map((t) => String(t).trim())
+              .filter(Boolean)
+              .map((t) => [t.toLowerCase(), t] as const),
+          ).values(),
+        ).slice(0, 40);
+
+        let plainText = plainTextFromStructured(enriched);
+        let atsFit = scoreAtsFit(plainText, jdText, atsKeywordsClean);
+        // Weave remaining high-signal JD keywords into Skills so coverage
+        // reflects attached terms (target ≥90% keyword match).
+        if (atsFit.score < 90 && atsFit.missing.length) {
+          enriched = applyBoldTerms(
+            weaveAtsKeywords(enriched, atsFit.missing),
+            emphasis,
           );
-          if (typeof aiFit.score === "number") {
-            atsFit.score = Math.round(
-              Math.max(0, Math.min(100, Number(aiFit.score))),
-            );
-          }
-        } catch {
-          /* keyword score stands */
+          plainText = plainTextFromStructured(enriched);
+          atsFit = scoreAtsFit(plainText, jdText, atsKeywordsClean);
+          changed = [
+            ...changed,
+            `Attached ${Math.min(atsFit.matched.length, atsFit.keywords.length)} ATS keywords for JD coverage`,
+          ];
+          method =
+            method === "structure-preserved"
+              ? "keyword-weaved"
+              : `${method}+keyword-weaved`;
         }
         const draft = await db.studioDraft.create({
           data: {
@@ -1675,6 +1948,90 @@ export class AppService {
       case "studio.deleteDraft": {
         await db.studioDraft.deleteMany({ where: { id: d.draftId } });
         break;
+      }
+      case "studio.updateDraft": {
+        const draft = await db.studioDraft.findUnique({
+          where: { id: d.draftId },
+        });
+        if (!draft) throw new NotFoundException("Draft not found");
+        const structured = structuredFromPlainText(d.plainText);
+        const boldTerms = Array.isArray(draft.boldTerms)
+          ? draft.boldTerms.map(String)
+          : [];
+        const withBold = applyBoldTerms(structured, boldTerms);
+        const plainText = plainTextFromStructured(withBold);
+        const updated = await db.studioDraft.update({
+          where: { id: draft.id },
+          data: {
+            plainText,
+            structuredJson: json(withBold),
+          },
+        });
+        const mapped = mapStudioDraft(updated);
+        const atsFit = scoreAtsFit(
+          mapped.plainText,
+          draft.jdText || "",
+          boldTerms,
+        );
+        return { draft: mapped, atsFit };
+      }
+      case "studio.editChat": {
+        const draft = await db.studioDraft.findUnique({
+          where: { id: d.draftId },
+        });
+        if (!draft) throw new NotFoundException("Draft not found");
+        const source = mapStudioDraft(draft).structured;
+        const boldTerms = Array.isArray(draft.boldTerms)
+          ? draft.boldTerms.map(String)
+          : [];
+        let edited = source;
+        let reply = "Updated the resume.";
+        let method = "structure-preserved";
+        try {
+          const result = await aiRequest(
+            "/v1/resumes/edit-chat",
+            {
+              resume: source,
+              message: d.message,
+              jdText: draft.jdText || "",
+              useAi: true,
+            },
+            z.object({
+              title: z.string().optional(),
+              sections: z.array(z.any()),
+              reply: z.string().optional(),
+              method: z.string().optional(),
+            }),
+          );
+          const parsed = structuredResumeSchema.safeParse(result);
+          if (parsed.success) {
+            edited = applyBoldTerms(
+              parsed.data as StructuredResume,
+              boldTerms,
+            );
+            reply = String(result.reply || reply);
+            method = result.method || "ai-edited";
+          }
+        } catch {
+          reply =
+            "Could not apply an AI edit right now. Try again or switch to Manual edit.";
+          method = "error";
+        }
+        const plainText = plainTextFromStructured(edited);
+        const updated = await db.studioDraft.update({
+          where: { id: draft.id },
+          data: {
+            plainText,
+            structuredJson: json(edited),
+          },
+        });
+        const mapped = mapStudioDraft(updated);
+        const atsFit = scoreAtsFit(
+          mapped.plainText,
+          draft.jdText || "",
+          boldTerms,
+        );
+        return { draft: mapped, reply, method, atsFit };
       }
       case "scan": {
         if (!(o.profile as unknown as Profile).country)
@@ -1746,20 +2103,17 @@ export class AppService {
           },
         });
         const seededSources = await ensureStarterSources();
-        const sources = (
-          await db.source.findMany({ where: { enabled: true } })
-        ).map(
-          (s) =>
-            ({
-              id: s.id,
-              provider: s.provider as Source["provider"],
-              board: s.board,
-              company: s.company,
-              enabled: s.enabled,
-              lastRun: s.lastRun?.toISOString() || null,
-              lastError: s.lastError,
-            }) satisfies Source,
-        );
+        const { sources, expanded } = await sourcesForDiscoveryCrawl({
+          title,
+          prompt: d.prompt || "",
+          expandWithAi: false,
+          extraLimit: 16,
+        });
+        if (!sources.length) {
+          throw new BadRequestException(
+            "No employer sources available. Add boards in Settings or generate AI sources.",
+          );
+        }
         const existingJobs = await db.job.findMany({
           select: { url: true, payload: true },
           take: 5000,
@@ -1784,6 +2138,23 @@ export class AppService {
           existingUrls,
           existingSourceKeys,
         });
+        const savedJobs = await db.job.findMany({
+          where: { url: { in: result.jobs.map((job) => canonicalUrl(job.url)) } },
+          select: {
+            id: true, url: true, application: { select: { id: true } },
+            studioDrafts: { orderBy: { createdAt: "desc" }, take: 1, select: { id: true } },
+          },
+        });
+        const jobsByUrl = new Map(savedJobs.map((job) => [job.url, job]));
+        const jobs = result.jobs.map((job) => {
+          const saved = jobsByUrl.get(canonicalUrl(job.url));
+          return {
+            ...job,
+            id: saved?.id || job.id,
+            alreadySaved: !!saved?.application,
+            studioDraftId: saved?.studioDrafts[0]?.id,
+          };
+        });
         await db.auditLog.create({
           data: {
             action: "discovery.crawl",
@@ -1794,6 +2165,7 @@ export class AppService {
               cleaned: result.cleaned,
               returned: result.jobs.length,
               seededSources,
+              expandedSources: expanded.length,
               sourceErrors: result.sourceErrors,
             }),
           },
@@ -1804,91 +2176,80 @@ export class AppService {
           workplace,
           crawled: result.crawled,
           cleaned: result.cleaned,
-          jobs: result.jobs,
+          jobs,
           sourceErrors: result.sourceErrors,
           seededSources,
+          expandedSources: expanded,
         };
       }
       case "discovery.keep": {
         const profile = o.profile as unknown as Profile;
         const modes = o.modes as unknown as CareerMode[];
-        const saved: string[] = [];
-        const skipped: string[] = [];
-        for (const row of d.jobs as any[]) {
-          const url = canonicalUrl(row.url);
-          if (await db.job.findUnique({ where: { url } })) {
-            skipped.push(url);
-            continue;
+        return db.$transaction(async (tx) => {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(12012)`;
+          const savedIds: string[] = [];
+          const skipped: string[] = [];
+          for (const row of d.jobs) {
+            const job = await upsertDiscoveryJob(tx, row, profile, modes);
+            if (await tx.application.findUnique({ where: { jobId: job.id } })) {
+              skipped.push(row.url);
+              continue;
+            }
+            await tx.application.create({
+              data: {
+                jobId: job.id,
+                stage: "Saved",
+                contactEmail: row.contactEmail || null,
+                events: { create: { type: "saved", note: "Saved from Discover crawl" } },
+              },
+            });
+            savedIds.push(job.id);
           }
-          const now = new Date().toISOString();
-          const payload = matchAll(
-            {
-              id: "",
-              company: row.company,
-              title: row.title,
-              location: row.location || "Not specified",
-              url,
-              remote: !!row.remote,
-              workplaceType: row.workplaceType,
-              countries: row.countries || [],
-              worldwide: !!row.worldwide,
-              salary: row.salary || "Not disclosed",
-              salaryMin: row.salaryMin ?? null,
-              employment: row.employment || "Not specified",
-              technologies: row.technologies || [],
-              description: row.description,
-              contactEmail: row.contactEmail || null,
-              source: row.source || "Manual",
-              sourceId: row.sourceId || crypto.randomUUID(),
-              postedAt: row.postedAt || now,
-              discoveredAt: now,
-              active: true,
-              viewed: false,
-              hidden: false,
-              matches: {},
-            },
-            profile,
-            modes,
-          );
-          const created = await db.job.create({
+          await tx.auditLog.create({
             data: {
-              company: payload.company,
-              title: payload.title,
-              location: payload.location,
-              url,
-              fingerprint: fingerprint(payload),
-              payload: json(payload),
-              sightings: {
-                create: {
-                  provider: `${payload.source}`,
-                  externalId: payload.sourceId,
-                },
-              },
+              action: "discovery.keep",
+              metadata: json({ saved: savedIds.length, skipped: skipped.length }),
             },
           });
-          await db.application.create({
-            data: {
-              jobId: created.id,
-              stage: "Saved",
-              contactEmail: payload.contactEmail || null,
-              sendStatus: "none",
-              events: {
-                create: {
-                  type: "saved",
-                  note: "Saved from Discover crawl",
-                },
-              },
-            },
-          });
-          saved.push(created.id);
-        }
-        await db.auditLog.create({
-          data: {
-            action: "discovery.keep",
-            metadata: json({ saved: saved.length, skipped: skipped.length }),
-          },
-        });
-        return { ok: true, savedIds: saved, skipped };
+          return { ok: true, savedIds, skipped };
+        }, { timeout: 20000 });
+      }
+      case "studio.batch.start": {
+        const existing = await getStudioBatch(d.requestId);
+        if (existing) return { batch: existing };
+        const library = await this.hydrateLibraryResume(
+          d.libraryResumeId,
+          o.portfolioDraft as unknown as Portfolio,
+        );
+        if (!library || isPlaceholderResumeText(library.plainText))
+          throw new BadRequestException("Choose a Resume Studio library resume with readable text.");
+        return { batch: await startStudioBatch({
+          ...d,
+          source: mapLibraryItem(library).structured,
+          profile: o.profile as unknown as Profile,
+          modes: o.modes as unknown as CareerMode[],
+        }) };
+      }
+      case "studio.batch.status":
+        return { batch: await getStudioBatch(d.batchId) };
+      case "studio.batch.retry":
+        return { batch: await retryStudioBatchItem(d.itemId, d.description, d.regenerate) };
+      case "studio.draft.open": {
+        const draft = await db.studioDraft.findUnique({ where: { id: d.draftId } });
+        if (!draft) throw new NotFoundException("Resume draft not found.");
+        const versions = draft.jobId
+          ? await db.studioDraft.findMany({
+              where: { jobId: draft.jobId },
+              orderBy: { createdAt: "desc" },
+              select: { id: true, createdAt: true },
+            })
+          : [];
+        const mapped = mapStudioDraft(draft);
+        return {
+          draft: mapped,
+          versions,
+          atsFit: scoreAtsFit(mapped.plainText, mapped.jdText, mapped.boldTerms),
+        };
       }
       case "discovery.search": {
         // Back-compat: crawl preview is preferred; keep rank-after-scan for older clients.
@@ -1946,6 +2307,13 @@ export class AppService {
 
         const profile = o.profile as unknown as Profile;
         const seededSources = await ensureStarterSources();
+        // Expand beyond current enabled list so search is not stuck on starters.
+        await sourcesForDiscoveryCrawl({
+          title,
+          prompt: d.prompt || "",
+          expandWithAi: false,
+          extraLimit: 12,
+        });
         let taskId: string | undefined;
         let scanning = false;
         let scanSkippedReason: string | undefined;
@@ -1954,7 +2322,7 @@ export class AppService {
         });
         if (!enabledSources) {
           scanSkippedReason =
-            "Add an enabled employer source in Settings so Discover can scan boards.";
+            "Add an enabled employer source in Settings, or Generate 10 with AI.";
         } else {
           try {
             const task = await this.task("scan");
@@ -2068,6 +2436,154 @@ export class AppService {
     });
     return { ok: true };
   }
+  async resolveSourceUrl(url: string, title = "") {
+    const local = parseBoardUrl(url);
+    if (local) {
+      return {
+        sources: [local],
+        note: `Detected ${local.provider} board “${local.board}”.`,
+        method: "parsed" as const,
+      };
+    }
+    try {
+      const resolved = await aiRequest(
+        "/v1/jobs/resolve-source",
+        { url, title, useAi: true },
+        z.object({
+          sources: z.array(
+            z.object({
+              company: z.string(),
+              provider: z.enum(["greenhouse", "lever", "ashby"]),
+              board: z.string(),
+            }),
+          ),
+          note: z.string().optional(),
+          method: z.string().optional(),
+        }),
+      );
+      const sources = uniqueBoards(
+        (resolved.sources || []).map((s) => ({
+          company: s.company,
+          provider: s.provider,
+          board: s.board,
+        })),
+      ).filter((s) => /^[a-zA-Z0-9_-]{1,100}$/.test(s.board));
+      if (sources.length) {
+        return {
+          sources,
+          note:
+            resolved.note ||
+            "Mapped that URL to crawlable employer boards.",
+          method: (resolved.method || "mapped") as string,
+        };
+      }
+    } catch {
+      /* fall through */
+    }
+    try {
+      const host = new URL(
+        /^https?:\/\//i.test(url) ? url : `https://${url}`,
+      ).hostname.replace(/^www\./, "");
+      if (isAggregatorHost(host)) {
+        const existing = await db.source.findMany({
+          select: { provider: true, board: true },
+        });
+        return {
+          sources: boardsNotIn(CURATED_BOARDS, existing, 3),
+          note: "Aggregator URLs aren’t direct ATS feeds — mapped to crawlable employer boards.",
+          method: "suggested",
+        };
+      }
+      const guess = host.split(".")[0].replace(/[^a-zA-Z0-9_-]/g, "");
+      if (guess) {
+        return {
+          sources: [
+            {
+              company: humanizeBoard(guess),
+              provider: "greenhouse" as const,
+              board: guess,
+            },
+          ],
+          note: `Guessed Greenhouse board “${guess}” from the site. Toggle it off if scans fail.`,
+          method: "suggested",
+        };
+      }
+    } catch {
+      /* ignore */
+    }
+    return {
+      sources: [] as BoardSpec[],
+      note: "Could not resolve that URL into a crawlable source.",
+      method: "error",
+    };
+  }
+
+  async resolveSourceSpecs(input: {
+    url: string;
+    board: string;
+    provider?: "greenhouse" | "lever" | "ashby";
+    company: string;
+    title?: string;
+  }) {
+    const url = (input.url || "").trim();
+    const boardField = (input.board || "").trim();
+    if (url || /:\/\//.test(boardField) || boardField.includes("/")) {
+      const target = url || boardField;
+      const resolved = await this.resolveSourceUrl(target, input.title || "");
+      if (resolved.sources.length) {
+        if (input.company.trim() && resolved.sources.length === 1) {
+          resolved.sources[0] = {
+            ...resolved.sources[0],
+            company: input.company.trim(),
+          };
+        }
+        if (input.provider && resolved.sources.length === 1) {
+          resolved.sources[0] = {
+            ...resolved.sources[0],
+            provider: input.provider,
+          };
+        }
+        return resolved;
+      }
+    }
+    if (
+      input.provider &&
+      /^[a-zA-Z0-9_-]{1,100}$/.test(boardField) &&
+      (input.company.trim() || boardField)
+    ) {
+      return {
+        sources: [
+          {
+            company: input.company.trim() || humanizeBoard(boardField),
+            provider: input.provider,
+            board: boardField,
+          },
+        ],
+        note: "Added employer board.",
+        method: "manual",
+      };
+    }
+    const fromBoard = parseBoardUrl(boardField);
+    if (fromBoard) {
+      return {
+        sources: [
+          {
+            ...fromBoard,
+            company: input.company.trim() || fromBoard.company,
+            provider: input.provider || fromBoard.provider,
+          },
+        ],
+        note: `Detected ${fromBoard.provider} board “${fromBoard.board}”.`,
+        method: "parsed",
+      };
+    }
+    return {
+      sources: [] as BoardSpec[],
+      note: "Paste a job/careers URL (LinkedIn, Indeed, Greenhouse, etc.) and we’ll auto-fix it.",
+      method: "error",
+    };
+  }
+
   async rematch(profile: Profile, modes: CareerMode[]) {
     const jobs = await db.job.findMany();
     for (const job of jobs)

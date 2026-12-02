@@ -16,6 +16,7 @@ import { isOwner } from "./modules/auth/index.js";
 async function main() {
   const app = await NestFactory.create(AppModule, {
     logger: ["error", "warn", "log"],
+    bodyParser: false,
   });
   const express = app.getHttpAdapter().getInstance();
   if (process.env.TRUST_PROXY === "1") express.set("trust proxy", 1);
@@ -47,9 +48,6 @@ async function main() {
       legacyHeaders: false,
     }),
   );
-  app.use(bodyJson({ limit: "2mb" }));
-  app.use(urlencoded({ extended: false, limit: "100kb" }));
-
   app.use(async (req: Request, res: Response, next: () => void) => {
     if (
       req.method === "OPTIONS" ||
@@ -76,6 +74,20 @@ async function main() {
     res.setHeader("Cache-Control", "no-store");
     next();
   });
+  // A batch can carry forty complete job descriptions. Authorize before parsing
+  // the larger payload and keep the existing cap on other routes.
+  const parseBatch = bodyJson({ limit: "10mb" });
+  const parseDefault = bodyJson({ limit: "2mb" });
+  app.use((req: Request, res: Response, next: () => void) => {
+    const isBatch =
+      req.method === "POST" &&
+      [
+        "/api/actions/studio.batch.start",
+        "/api/actions/discovery.keep",
+      ].includes(req.path);
+    (isBatch ? parseBatch : parseDefault)(req, res, next);
+  });
+  app.use(urlencoded({ extended: false, limit: "100kb" }));
   await app.listen(Number(process.env.PORT) || 4000, "0.0.0.0");
   console.log(`JobNester API: ${apiOrigin}`);
 }

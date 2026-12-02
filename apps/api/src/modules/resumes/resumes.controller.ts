@@ -12,9 +12,15 @@ import {
 import { FileInterceptor } from "@nestjs/platform-express";
 import type { Request, Response } from "express";
 import { db } from "../../common/prisma.js";
-import { extractCv } from "../../documents/portfolio-import.js";
+import {
+  extractCv,
+  isPlaceholderResumeText,
+} from "../../documents/portfolio-import.js";
 import { documentResponse } from "../../documents/document-response.js";
-import { structuredDocumentResponse } from "../../documents/structured-document.js";
+import {
+  structuredDocumentHtml,
+  structuredDocumentResponse,
+} from "../../documents/structured-document.js";
 import { uploadAsset } from "../assets/assets.js";
 import {
   applyBoldTerms,
@@ -55,9 +61,9 @@ export class ResumesController {
   ) {
     if (!file) throw new BadRequestException("Choose a resume file to upload.");
     const text = await extractCv(file);
-    if (text.trim().length < 40)
+    if (text.trim().length < 40 || isPlaceholderResumeText(text))
       throw new BadRequestException(
-        "Could not read enough text from that resume.",
+        "Could not read a real resume from that file. Upload your original PDF/DOCX/TXT (not a previous JobNester tailored stub).",
       );
     const upload = await uploadAsset(file);
     const makeDefault =
@@ -86,21 +92,37 @@ export class ResumesController {
     );
   }
 
-  @Get("studio/drafts/:id/download")
-  async downloadDraft(
-    @Param("id") id: string,
-    @Req() req: Request,
-    @Res() res: Response,
-  ) {
+  private async studioDraftDoc(id: string) {
     const draft = await db.studioDraft.findUniqueOrThrow({ where: { id } });
     const structured = (draft.structuredJson ||
       structuredFromPlainText(draft.plainText)) as StructuredResume;
     const boldTerms = Array.isArray(draft.boldTerms)
       ? draft.boldTerms.map(String)
       : [];
+    return {
+      draft,
+      doc: applyBoldTerms(structured, boldTerms),
+    };
+  }
+
+  @Get("studio/drafts/:id/preview")
+  async previewDraft(@Param("id") id: string, @Res() res: Response) {
+    const { draft, doc } = await this.studioDraftDoc(id);
+    const html = structuredDocumentHtml(draft.name, doc);
+    res.setHeader("Cache-Control", "private, no-store");
+    res.type("text/html; charset=utf-8").send(html);
+  }
+
+  @Get("studio/drafts/:id/download")
+  async downloadDraft(
+    @Param("id") id: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const { draft, doc } = await this.studioDraftDoc(id);
     await structuredDocumentResponse(
       res,
-      applyBoldTerms(structured, boldTerms),
+      doc,
       String(req.query.format || "pdf"),
       draft.name,
     );

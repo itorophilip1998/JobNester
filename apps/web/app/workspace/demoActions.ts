@@ -2,6 +2,9 @@
 import {
   type AppState,
   type Job,
+  type ResumeLibraryItem,
+  type StudioBatchItem,
+  tailorStudioResumeForJob,
   composeResume,
   applyTransition,
   canonicalUrl,
@@ -9,7 +12,189 @@ import {
   structuredFromPlainText,
   plainTextFromStructured,
   applyBoldTerms,
+  scoreAtsFit,
+  extractAtsKeywords,
+  weaveAtsKeywords,
 } from "@jobnester/core";
+
+const DEMO_AI_SOURCES: {
+  company: string;
+  provider: "greenhouse" | "lever" | "ashby";
+  board: string;
+}[] = [
+  { company: "Datadog", provider: "greenhouse", board: "datadog" },
+  { company: "Figma", provider: "greenhouse", board: "figma" },
+  { company: "OpenAI", provider: "ashby", board: "openai" },
+  { company: "Ramp", provider: "ashby", board: "ramp" },
+  { company: "Cursor", provider: "ashby", board: "cursor" },
+  { company: "Spotify", provider: "lever", board: "spotify" },
+  { company: "Netflix", provider: "lever", board: "netflix" },
+  { company: "Plaid", provider: "greenhouse", board: "plaid" },
+  { company: "Retool", provider: "ashby", board: "retool" },
+  { company: "Atlassian", provider: "lever", board: "atlassian" },
+  { company: "GitLab", provider: "greenhouse", board: "gitlab" },
+  { company: "Canva", provider: "lever", board: "canva" },
+];
+
+function humanizeDemoBoard(slug: string) {
+  if (slug.toLowerCase() === "accenturefederalservices")
+    return "Accenture Federal Services";
+  return slug.replace(/[-_]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+function parseDemoBoardUrl(raw: string): {
+  company: string;
+  provider: "greenhouse" | "lever" | "ashby";
+  board: string;
+} | null {
+  const text = (raw || "").trim();
+  if (!text) return null;
+  try {
+    const url = new URL(/^https?:\/\//i.test(text) ? text : `https://${text}`);
+    const host = url.hostname.toLowerCase().replace(/^www\./, "");
+    const path = url.pathname.replace(/\/+$/, "");
+    let m =
+      /(?:job-)?boards\.greenhouse\.io$/i.test(host) &&
+      path.match(/^\/([a-zA-Z0-9_-]+)/);
+    if (m)
+      return {
+        company: humanizeDemoBoard(m[1]),
+        provider: "greenhouse",
+        board: m[1],
+      };
+    m = /jobs\.lever\.co$/i.test(host) && path.match(/^\/([a-zA-Z0-9_-]+)/);
+    if (m)
+      return {
+        company: humanizeDemoBoard(m[1]),
+        provider: "lever",
+        board: m[1],
+      };
+    m = /jobs\.ashbyhq\.com$/i.test(host) && path.match(/^\/([a-zA-Z0-9_-]+)/);
+    if (m)
+      return {
+        company: humanizeDemoBoard(m[1]),
+        provider: "ashby",
+        board: m[1],
+      };
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function resolveDemoUrl(raw: string): {
+  sources: {
+    company: string;
+    provider: "greenhouse" | "lever" | "ashby";
+    board: string;
+  }[];
+  note: string;
+  method: string;
+} {
+  const parsed = parseDemoBoardUrl(raw);
+  if (parsed)
+    return {
+      sources: [parsed],
+      note: `Detected ${parsed.provider} board “${parsed.board}”.`,
+      method: "parsed",
+    };
+  const host = (() => {
+    try {
+      return new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`)
+        .hostname.replace(/^www\./, "")
+        .toLowerCase();
+    } catch {
+      return "";
+    }
+  })();
+  if (
+    /(linkedin\.com|indeed\.com|jobright\.ai|provn\.co|glassdoor\.com)/i.test(
+      host,
+    )
+  ) {
+    return {
+      sources: DEMO_AI_SOURCES.slice(0, 3),
+      note: "Aggregator URLs aren’t direct ATS feeds — mapped to crawlable employer boards.",
+      method: "suggested",
+    };
+  }
+  if (host) {
+    const guess = host.split(".")[0].replace(/[^a-zA-Z0-9_-]/g, "");
+    if (guess)
+      return {
+        sources: [
+          {
+            company: humanizeDemoBoard(guess),
+            provider: "greenhouse",
+            board: guess,
+          },
+        ],
+        note: `Guessed Greenhouse board “${guess}” from the site.`,
+        method: "suggested",
+      };
+  }
+  return { sources: [], note: "Could not resolve that URL.", method: "error" };
+}
+
+type BatchDemoState = AppState & { __studioBatchSource?: ResumeLibraryItem };
+
+function upsertDemoDiscoveryJob(n: AppState, row: Job, now: string) {
+  const url = canonicalUrl(row.url);
+  const existing = n.jobs.find((j) => canonicalUrl(j.url) === url);
+  if (existing) return existing;
+  const job = matchAll(
+    {
+      id: crypto.randomUUID(),
+      company: row.company,
+      title: row.title,
+      location: row.location || "Not specified",
+      remote: !!row.remote,
+      workplaceType: row.workplaceType,
+      countries: row.countries || [],
+      worldwide: !!row.worldwide,
+      salary: row.salary || "Not disclosed",
+      salaryMin: row.salaryMin ?? null,
+      employment: row.employment || "Not specified",
+      technologies: row.technologies || [],
+      description: row.description,
+      url,
+      contactEmail: row.contactEmail || null,
+      source: row.source || "Demo",
+      sourceId: row.sourceId || crypto.randomUUID(),
+      postedAt: row.postedAt || now,
+      discoveredAt: now,
+      active: true,
+      viewed: false,
+      hidden: false,
+      matches: {},
+    },
+    n.profile,
+    n.modes,
+  );
+  n.jobs.unshift(job);
+  return job;
+}
+
+function createDemoBatchDraft(s: AppState, source: ResumeLibraryItem, job: Job, now: string) {
+  const tailored = tailorStudioResumeForJob(source.structured, job);
+  const id = crypto.randomUUID();
+  s.studioDrafts.unshift({
+    id,
+    jobId: job.id,
+    libraryResumeId: source.id,
+    name: `${job.company} · ${job.title}`,
+    jdUrl: job.url,
+    jdText: job.description,
+    structured: tailored.structured,
+    plainText: tailored.plainText,
+    boldTerms: tailored.boldTerms,
+    shareToken: null,
+    publishedAt: null,
+    createdAt: now,
+    updatedAt: now,
+  });
+  return id;
+}
 
 function demoAction(s: AppState, action: string, d: any): AppState {
   const n = structuredClone(s);
@@ -274,38 +459,8 @@ function demoAction(s: AppState, action: string, d: any): AppState {
   if (action === "settings.save") n.settings = d;
   if (action === "discovery.keep") {
     for (const row of (d.jobs || []) as any[]) {
-      const url = canonicalUrl(row.url);
-      if (n.jobs.some((j) => canonicalUrl(j.url) === url)) continue;
-      const job = matchAll(
-        {
-          id: crypto.randomUUID(),
-          company: row.company,
-          title: row.title,
-          location: row.location || "Not specified",
-          remote: !!row.remote,
-          workplaceType: row.workplaceType,
-          countries: row.countries || [],
-          worldwide: !!row.worldwide,
-          salary: row.salary || "Not disclosed",
-          salaryMin: row.salaryMin ?? null,
-          employment: row.employment || "Not specified",
-          technologies: row.technologies || [],
-          description: row.description,
-          url,
-          contactEmail: row.contactEmail || null,
-          source: row.source || "Demo",
-          sourceId: row.sourceId || crypto.randomUUID(),
-          postedAt: row.postedAt || now,
-          discoveredAt: now,
-          active: true,
-          viewed: false,
-          hidden: false,
-          matches: {},
-        },
-        n.profile,
-        n.modes,
-      );
-      n.jobs.unshift(job);
+      const job = upsertDemoDiscoveryJob(n, row, now);
+      if (n.applications.some((entry) => entry.jobId === job.id)) continue;
       n.applications.push({
         id: crypto.randomUUID(),
         jobId: job.id,
@@ -325,6 +480,46 @@ function demoAction(s: AppState, action: string, d: any): AppState {
       });
     }
   }
+  if (action === "studio.batch.start" && n.studioBatch?.id !== d.requestId) {
+    const source = n.resumeLibrary.find((resume) => resume.id === d.libraryResumeId);
+    if (!source || source.plainText.trim().length < 80) throw Error("Choose a library resume with readable text.");
+    const items: StudioBatchItem[] = [];
+    const seen = new Set<string>();
+    for (const row of d.jobs) {
+      const stored = upsertDemoDiscoveryJob(n, row, now);
+      if (seen.has(stored.id)) continue;
+      seen.add(stored.id);
+      const job: Job = { ...stored, title: row.title, company: row.company, description: row.description };
+      const existing = !d.regenerate && n.studioDrafts.find((draft) => draft.jobId === job.id);
+      const draftId = existing ? existing.id :
+        job.description.trim().length >= 80 ? createDemoBatchDraft(n, source, job, now) : null;
+      items.push({
+        id: crypto.randomUUID(),
+        job,
+        status: draftId ? "ready" : "needs-description",
+        message: draftId ? "" : "Paste the full job description to generate a resume.",
+        draftId,
+        saved: n.applications.some((application) => application.jobId === job.id),
+      });
+    }
+    n.studioBatch = { id: d.requestId, libraryResumeId: source.id, items };
+    (n as BatchDemoState).__studioBatchSource = source;
+  }
+  if (action === "studio.batch.retry") {
+    const item = n.studioBatch?.items.find((row) => row.id === d.itemId);
+    const source = (n as BatchDemoState).__studioBatchSource;
+    if (!item || !source) throw Error("Resume batch item not found.");
+    const description = d.description?.trim() || item.job.description;
+    if (description.trim().length < 80) throw Error("Paste the full job description.");
+    item.job = { ...item.job, description };
+    item.draftId = createDemoBatchDraft(n, source, item.job, now);
+    item.status = "ready";
+    item.message = "";
+  }
+  if (action === "discovery.keep" && n.studioBatch) {
+    for (const item of n.studioBatch.items)
+      item.saved = n.applications.some((application) => application.jobId === item.job.id);
+  }
   if (action === "ai.credentials.save") {
     n.settings = {
       ...n.settings,
@@ -341,14 +536,80 @@ function demoAction(s: AppState, action: string, d: any): AppState {
     localStorage.removeItem("jobnester-demo-ai-configured");
     n.aiConfigured = false;
   }
-  if (action === "source.add")
-    n.sources.push({
-      ...d,
-      id: crypto.randomUUID(),
-      enabled: true,
-      lastRun: null,
-      lastError: null,
-    });
+  if (action === "source.resolve" || action === "source.add") {
+    const url = String(d.url || d.board || "").trim();
+    const parsed = parseDemoBoardUrl(url);
+    let specs = parsed
+      ? [parsed]
+      : resolveDemoUrl(url).sources;
+    if (action === "source.add" && d.provider && d.board && !url) {
+      specs = [
+        {
+          company: String(d.company || d.board),
+          provider: d.provider,
+          board: String(d.board),
+        },
+      ];
+    }
+    if (action === "source.resolve") {
+      const resolved = parsed
+        ? {
+            sources: specs,
+            note: `Detected ${specs[0].provider} board “${specs[0].board}”.`,
+            method: "parsed",
+          }
+        : resolveDemoUrl(url);
+      (n as any).__lastSourceResolve = resolved;
+    } else {
+      const added: typeof specs = [];
+      for (const source of specs) {
+        if (
+          n.sources.some(
+            (s) =>
+              s.provider === source.provider &&
+              s.board.toLowerCase() === source.board.toLowerCase(),
+          )
+        )
+          continue;
+        n.sources.push({
+          id: crypto.randomUUID(),
+          company: String(d.company || "").trim() || source.company,
+          provider: source.provider,
+          board: source.board,
+          enabled: true,
+          lastRun: null,
+          lastError: null,
+        });
+        added.push(source);
+      }
+      (n as any).__lastSourceAdd = {
+        added,
+        count: added.length,
+        note: parsed
+          ? `Detected ${specs[0]?.provider} board “${specs[0]?.board}”.`
+          : resolveDemoUrl(url).note,
+        method: parsed ? "parsed" : "suggested",
+      };
+    }
+  }
+  if (action === "source.suggest") {
+    const have = new Set(
+      n.sources.map((s) => `${s.provider}:${s.board}`.toLowerCase()),
+    );
+    const pool = DEMO_AI_SOURCES.filter(
+      (s) => !have.has(`${s.provider}:${s.board}`.toLowerCase()),
+    ).slice(0, d.count || 10);
+    for (const source of pool) {
+      n.sources.push({
+        ...source,
+        id: crypto.randomUUID(),
+        enabled: true,
+        lastRun: null,
+        lastError: null,
+      });
+    }
+    (n as any).__lastSourceSuggest = { added: pool, count: pool.length };
+  }
   if (action === "source.toggle")
     n.sources = n.sources.map((x) =>
       x.id === d.id ? { ...x, enabled: !x.enabled } : x,
@@ -491,15 +752,34 @@ function demoAction(s: AppState, action: string, d: any): AppState {
     const jdText =
       d.jdText ||
       "We need TypeScript, React, and Node experience for a senior product engineering role.";
-    const structured = applyBoldTerms(library.structured, d.boldTerms || []);
+    const keywords = extractAtsKeywords(jdText);
+    const emphasis = Array.from(
+      new Map(
+        [...(d.boldTerms || []), ...keywords]
+          .map((t) => String(t).trim())
+          .filter(Boolean)
+          .map((t) => [t.toLowerCase(), t] as const),
+      ).values(),
+    );
+    let structured = applyBoldTerms(library.structured, emphasis);
+    let plainText = plainTextFromStructured(structured);
+    let atsFit = scoreAtsFit(plainText, jdText, keywords);
+    if (atsFit.score < 90 && atsFit.missing.length) {
+      structured = applyBoldTerms(
+        weaveAtsKeywords(structured, atsFit.missing),
+        emphasis,
+      );
+      plainText = plainTextFromStructured(structured);
+      atsFit = scoreAtsFit(plainText, jdText, keywords);
+    }
     const draft = {
       id: crypto.randomUUID(),
       libraryResumeId: library.id,
       name: `${library.name} · tailored`,
       jdUrl: d.jdUrl || "",
       jdText,
-      boldTerms: d.boldTerms || [],
-      plainText: plainTextFromStructured(structured),
+      boldTerms: emphasis,
+      plainText,
       structured,
       shareToken: null,
       publishedAt: null,
@@ -509,6 +789,7 @@ function demoAction(s: AppState, action: string, d: any): AppState {
     };
     n.studioDrafts.unshift(draft);
     (n as any).__lastStudioDraft = draft;
+    (n as any).__lastStudioAtsFit = atsFit;
   }
   if (action === "studio.publish") {
     const draft = (n.studioDrafts || []).find((x) => x.id === d.draftId);
@@ -521,6 +802,48 @@ function demoAction(s: AppState, action: string, d: any): AppState {
   }
   if (action === "studio.deleteDraft") {
     n.studioDrafts = (n.studioDrafts || []).filter((x) => x.id !== d.draftId);
+  }
+  if (action === "studio.updateDraft") {
+    const draft = (n.studioDrafts || []).find((x) => x.id === d.draftId);
+    if (!draft) throw Error("Draft not found");
+    const structured = applyBoldTerms(
+      structuredFromPlainText(d.plainText),
+      draft.boldTerms || [],
+    );
+    draft.structured = structured;
+    draft.plainText = plainTextFromStructured(structured);
+    draft.updatedAt = now;
+    (n as any).__lastStudioDraft = draft;
+    (n as any).__lastStudioAtsFit = scoreAtsFit(
+      draft.plainText,
+      draft.jdText || "",
+      draft.boldTerms || [],
+    );
+  }
+  if (action === "studio.editChat") {
+    const draft = (n.studioDrafts || []).find((x) => x.id === d.draftId);
+    if (!draft) throw Error("Draft not found");
+    const note = String(d.message || "").trim();
+    const sections = [...(draft.structured?.sections || [])];
+    if (sections[0]) {
+      sections[0] = {
+        ...sections[0],
+        lines: [
+          ...(sections[0].lines || []),
+          [{ text: `Edit: ${note.slice(0, 240)}`, bold: false }],
+        ],
+      };
+    }
+    draft.structured = { ...draft.structured, sections };
+    draft.plainText = plainTextFromStructured(draft.structured);
+    draft.updatedAt = now;
+    (n as any).__lastStudioDraft = draft;
+    (n as any).__lastStudioEditReply = `Applied: ${note.slice(0, 120)}`;
+    (n as any).__lastStudioAtsFit = scoreAtsFit(
+      draft.plainText,
+      draft.jdText || "",
+      draft.boldTerms || [],
+    );
   }
   if (action === "scan")
     throw Error(

@@ -3,6 +3,7 @@ import { writeFile } from "node:fs/promises";
 import {
   aiRequest,
   aiCapabilities,
+  ownerAiConfigured,
   resumeResponse,
   composeResponse,
 } from "../../api/src/ai/ai-client.js";
@@ -10,6 +11,11 @@ import "../../api/src/config/index.js";
 import { Worker } from "bullmq";
 import { Prisma, type Source as DbSource } from "@prisma/client";
 import { db, json, queue } from "../../api/src/service.js";
+import { structuredResumeSchema } from "../../api/src/modules/workspace/workspace.service.js";
+import {
+  enqueueStudioBatch,
+  studioBatchQueueKey,
+} from "../../api/src/modules/workspace/studio-batches.js";
 import {
   redisConnection,
   required,
@@ -30,11 +36,13 @@ import {
   matchAll,
   fingerprint,
   emptyState,
+  tailorStudioResumeForJob,
   type Profile,
   type Settings,
   type CareerMode,
   type Job,
   type Source,
+  type StructuredResume,
 } from "@jobnester/core";
 const u = new URL(redisConnection.url);
 const connection = {
@@ -193,14 +201,18 @@ async function reserveAi(
   taskId: string,
   budget: number,
   attempt: number,
+  configured = async () => (await aiCapabilities()).llmConfigured,
 ): Promise<boolean> {
-  if (budget <= 0 || !(await aiCapabilities()).llmConfigured) return false;
+  if (budget <= 0 || !(await configured())) return false;
   const since = new Date();
   since.setUTCDate(1);
   since.setUTCHours(0, 0, 0, 0);
   return db.$transaction(
     async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(8675309)`;
+      const reservationId = `${taskId}:${attempt}`;
+      if (await tx.aiUsage.findUnique({ where: { taskId: reservationId } }))
+        return true;
       const usage = await tx.aiUsage.aggregate({
         _sum: { reservedUsd: true },
         where: { createdAt: { gte: since } },
@@ -208,7 +220,7 @@ async function reserveAi(
       if ((usage._sum.reservedUsd || 0) + 0.1 > budget) return false;
       await tx.aiUsage.create({
         data: {
-          taskId: `${taskId}:${attempt}`,
+          taskId: reservationId,
           model: process.env.GEMINI_MODEL || "gemini-2.0-flash",
           reservedUsd: 0.1,
         },
@@ -397,7 +409,12 @@ async function sendApplication(taskId: string, data: any) {
     body?: string;
     coverLetter?: string;
   } | null;
-  if (!application.contactEmail || !draft?.subject || !draft?.body || !draft?.coverLetter)
+  if (
+    !application.contactEmail ||
+    !draft?.subject ||
+    !draft?.body ||
+    !draft?.coverLetter
+  )
     throw Error("Application email draft or recipient is incomplete.");
   const resume = await db.resume.findUniqueOrThrow({
     where: { id: data.resumeId || application.resumeId || "" },
@@ -446,7 +463,9 @@ async function sendApplication(taskId: string, data: any) {
       where: { id: application.id },
       data: { sendStatus: "failed" },
     });
-    throw Error(`Gmail send failed with HTTP ${response.status}. Reconnect Gmail with send permission.`);
+    throw Error(
+      `Gmail send failed with HTTP ${response.status}. Reconnect Gmail with send permission.`,
+    );
   }
   await db.application.update({
     where: { id: application.id },
@@ -548,9 +567,154 @@ async function gmail(taskId: string) {
   } while (pageToken && count < 100);
   return `Synchronized ${count} threads from the last 90 days. Review associations and suggested status updates manually.`;
 }
+async function generateStudioBatchDraft(
+  itemId: string,
+  revision: number,
+  attempt: number,
+) {
+  const item = await db.studioBatchItem.findUnique({
+    where: { id: itemId },
+    include: { batch: true },
+  });
+  if (
+    !item ||
+    item.revision !== revision ||
+    !["queued", "running"].includes(item.status)
+  )
+    return;
+  const claim = await db.studioBatchItem.updateMany({
+    where: { id: itemId, revision, status: { in: ["queued", "running"] } },
+    data: { status: "running", message: "" },
+  });
+  if (!claim.count) return;
+  const source = item.batch.source as unknown as StructuredResume;
+  const job = {
+    ...(item.posting as unknown as Job),
+    description: item.description,
+  };
+  const owner = await db.owner.findUniqueOrThrow({ where: { id: "owner" } });
+  const useAi = await reserveAi(
+    studioBatchQueueKey(item),
+    (owner.settings as unknown as Settings).aiBudget,
+    attempt,
+    ownerAiConfigured,
+  );
+  const suggested = useAi
+    ? await aiRequest(
+        "/v1/resumes/enrich",
+        {
+          resume: source,
+          jdText: `${job.title}\n${job.company}\n\n${job.description}`.slice(
+            0,
+            50000,
+          ),
+          sourceGrounded: true,
+        },
+        structuredResumeSchema,
+      )
+    : undefined;
+  const tailored = tailorStudioResumeForJob(source, job, suggested);
+  await db.$transaction(async (tx) => {
+    const complete = await tx.studioBatchItem.updateMany({
+      where: { id: itemId, revision, status: "running" },
+      data: { status: "ready", message: "" },
+    });
+    if (!complete.count) return;
+    const batch = await tx.studioBatch.findUniqueOrThrow({
+      where: { id: item.batchId },
+    });
+    const batchItemKey = studioBatchQueueKey({ id: itemId, revision });
+    const draft = await tx.studioDraft.upsert({
+      where: { batchItemKey },
+      update: {},
+      create: {
+        batchItemKey,
+        jobId: item.jobId,
+        libraryResumeId: batch.libraryResumeId,
+        name: `${job.company} · ${job.title}`,
+        jdUrl: job.url,
+        jdText: job.description,
+        boldTerms: json(tailored.boldTerms),
+        plainText: tailored.plainText,
+        structuredJson: json(tailored.structured),
+      },
+    });
+    await tx.studioBatchItem.update({
+      where: { id: itemId },
+      data: { draftId: draft.id },
+    });
+  });
+}
+
+async function reconcileStudioBatches() {
+  try {
+    const items = await db.studioBatchItem.findMany({
+      where: {
+        OR: [
+          { status: "queued" },
+          {
+            status: "running",
+            updatedAt: { lt: new Date(Date.now() - 120000) },
+          },
+        ],
+      },
+      take: 80,
+    });
+    const queued = [];
+    for (const item of items) {
+      const queueState = await queue.getJobState(studioBatchQueueKey(item));
+      if (queueState === "failed") {
+        await db.studioBatchItem.updateMany({
+          where: {
+            id: item.id,
+            revision: item.revision,
+            status: { in: ["queued", "running"] },
+          },
+          data: {
+            status: "failed",
+            message: "Resume generation failed. Retry this job.",
+          },
+        });
+      } else if (queueState === "unknown") {
+        if (item.status === "running") {
+          const recovered = await db.studioBatchItem.updateMany({
+            where: {
+              id: item.id,
+              revision: item.revision,
+              status: "running",
+              updatedAt: item.updatedAt,
+            },
+            data: { status: "queued", revision: { increment: 1 } },
+          });
+          if (recovered.count)
+            queued.push({
+              ...item,
+              status: "queued",
+              revision: item.revision + 1,
+            });
+        } else {
+          queued.push(item);
+        }
+      }
+    }
+    await enqueueStudioBatch(queued);
+  } catch (error) {
+    console.error(
+      "Studio batch dispatcher:",
+      error instanceof Error ? error.message : "Failed",
+    );
+  }
+}
+
 const worker = new Worker(
   process.env.JOB_QUEUE_NAME || "jobnester",
   async (job) => {
+    if (job.name === "studio-batch")
+      return generateStudioBatchDraft(
+        job.data.itemId,
+        job.data.revision,
+        job.attemptsMade,
+      );
     const { taskId } = job.data;
     await progress(taskId, "Working…", 5);
     let message = "";
@@ -574,6 +738,25 @@ const worker = new Worker(
   { connection, concurrency: 2 },
 );
 worker.on("failed", async (job, error) => {
+  if (job?.name === "studio-batch") {
+    const final = job.attemptsMade >= (job.opts.attempts || 1);
+    await db.studioBatchItem
+      .updateMany({
+        where: {
+          id: job.data.itemId,
+          revision: job.data.revision,
+          status: "running",
+        },
+        data: {
+          status: final ? "failed" : "queued",
+          message: final
+            ? "Resume generation failed. Retry this job."
+            : "Retrying generation…",
+        },
+      })
+      .catch(() => {});
+    return;
+  }
   if (!job?.data.taskId) return;
   const final = job.attemptsMade >= (job.opts.attempts || 1);
   await db.task
@@ -651,10 +834,13 @@ void worker
   .then(() => writeFile("/tmp/jobnester-worker-heartbeat", String(Date.now())))
   .catch(() => {});
 const timer = setInterval(schedule, 60000);
+const studioTimer = setInterval(reconcileStudioBatches, 15000);
 void schedule();
+void reconcileStudioBatches();
 console.log("JobNester worker listening. Scheduled scans check every minute.");
 async function shutdown() {
   clearInterval(timer);
+  clearInterval(studioTimer);
   clearInterval(heartbeat);
   await worker.close();
   await queue.close();

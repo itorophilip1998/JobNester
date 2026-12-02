@@ -97,6 +97,15 @@ export interface Profile {
   phone?: string;
   portfolioUrl?: string;
 }
+export function canConfirmProfile(profile: Pick<Profile, "name" | "evidence">) {
+  return (
+    !!profile.name.trim() &&
+    profile.evidence.length > 0 &&
+    profile.evidence.every((item) =>
+      [item.company, item.role, item.text].every((value) => value.trim()),
+    )
+  );
+}
 export interface CvFit {
   score: number;
   reasons: string[];
@@ -193,6 +202,7 @@ export interface ApplicationEmailDraft {
   coverLetter: string;
 }
 export interface Application {
+  studioDraftId?: string | null;
   id: string;
   jobId: string;
   stage: Stage;
@@ -333,6 +343,7 @@ export interface ResumeLibraryItem {
 }
 export interface StudioDraft {
   id: string;
+  jobId?: string | null;
   libraryResumeId: string | null;
   name: string;
   jdUrl: string;
@@ -345,6 +356,103 @@ export interface StudioDraft {
   shareUrl?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+export type StudioBatchStatus =
+  "queued" | "running" | "ready" | "failed" | "needs-description";
+export const DISCOVER_STUDIO_BATCH_LIMIT = 40;
+export interface StudioBatchItem {
+  id: string;
+  job: Job;
+  status: StudioBatchStatus;
+  message: string;
+  draftId: string | null;
+  saved: boolean;
+}
+export interface StudioBatch {
+  id: string;
+  libraryResumeId: string | null;
+  items: StudioBatchItem[];
+}
+
+export function tailorStudioResumeForJob(
+  source: StructuredResume,
+  job: Pick<Job, "title" | "description">,
+  suggested?: StructuredResume,
+) {
+  const boldTerms = extractAtsKeywords(`${job.title}\n${job.description}`);
+  const text = (line: ResumeTextRun[]) => line.map((run) => run.text).join("");
+  const isBullet = (line: ResumeTextRun[]) =>
+    /^\s*(?:[•*·-]|\d+[.)])\s+/.test(text(line));
+  const canReorder = (line: ResumeTextRun[]) =>
+    /^\s*[•*·-]\s+/.test(text(line));
+  const target = job.title.trim();
+  const roleSections = source.sections.filter((section) =>
+    /experience|employment|work history/i.test(section.heading),
+  );
+  const verifiedTitle = roleSections.some((section) =>
+    section.lines.some(
+      (line) =>
+        !isBullet(line) &&
+        text(line)
+          .split(/\s+\|\s+|\s+\/\s+/)
+          .some((part) => part.trim().toLowerCase() === target.toLowerCase()),
+    ),
+  );
+  const sections = source.sections.map((section, index) => {
+    const lines = section.lines.filter(
+      (line) =>
+        !/^\s*(?:ATS focus|ATS keywords?|Keyword coverage)\s*:/i.test(
+          text(line),
+        ),
+    );
+    const suggestedOrder = new Map(
+      (
+        suggested?.sections.find((entry) => entry.id === section.id)?.lines ||
+        []
+      ).map((line, position) => [text(line), position]),
+    );
+    if (index === 0 && !section.heading && verifiedTitle) {
+      const headline = lines.findIndex((line) => text(line).trim());
+      if (
+        headline >= 0 &&
+        text(lines[headline]).length < 140 &&
+        /engineer|developer|architect|manager|designer|scientist|analyst/i.test(
+          text(lines[headline]),
+        ) &&
+        !/[@\d]|https?:\/\//i.test(text(lines[headline]))
+      )
+        lines[headline] = [{ text: target }];
+    }
+    const relevance = (line: ResumeTextRun[]) =>
+      boldTerms.filter((term) => containsTerm(text(line), term)).length;
+    for (let start = 0; start < lines.length;) {
+      if (!canReorder(lines[start])) {
+        start += 1;
+        continue;
+      }
+      let end = start + 1;
+      while (end < lines.length && canReorder(lines[end])) end += 1;
+      const ranked = lines
+        .slice(start, end)
+        .sort(
+          (a, b) =>
+            relevance(b) - relevance(a) ||
+            (suggestedOrder.get(text(a)) ?? Infinity) -
+              (suggestedOrder.get(text(b)) ?? Infinity),
+        );
+      lines.splice(start, end - start, ...ranked);
+      start = end;
+    }
+    return { ...section, lines };
+  });
+  const structured = applyBoldTerms({ ...source, sections }, boldTerms);
+  const plainText = plainTextFromStructured(structured);
+  return {
+    structured,
+    plainText,
+    boldTerms,
+    atsFit: scoreAtsFit(plainText, job.description, boldTerms),
+  };
 }
 export function plainTextFromStructured(doc: StructuredResume): string {
   const blocks: string[] = [];
@@ -418,6 +526,12 @@ export function applyBoldTerms(
     if (!text) return runs;
     type Mark = { start: number; end: number };
     const marks: Mark[] = [];
+    let offset = 0;
+    for (const run of runs) {
+      if (run.bold && run.text.length)
+        marks.push({ start: offset, end: offset + run.text.length });
+      offset += run.text.length;
+    }
     for (const re of patterns) {
       re.lastIndex = 0;
       let m: RegExpExecArray | null;
@@ -474,10 +588,38 @@ export function markdownFromStructured(doc: StructuredResume): string {
 }
 
 const ATS_STOP = new Set(
-  "a an the and or of to for with in on at by from as is are was were be been being this that these those it its their our your you we they he she who whom which what when where why how will would can could should may might must about into over under than then also more most such other only own same so than too very just".split(
+  "a an the and or of to for with in on at by from as is are was were be been being this that these those it its their our your you we they he she who whom which what when where why how will would can could should may might must about into over under than then also more most such other only own same so too very just web on daily lead own design review sound iso ai it".split(
     " ",
   ),
 );
+
+const ATS_BOILERPLATE =
+  /^(apply|similar|responsibilities|qualifications|requirements|see|role|key|lead|own|integrate|about|position|overview|experience|developing|deploying|preferred|required|nice|must|have|using|work|working|build|building|manage|managing|support|supporting|including|across|within|based|remote|hybrid|full|time|canada|toronto|montreal|vancouver|united|states|key responsibilities|position overview|about the (?:job|role|company)|what you(?:'| wi)?ll do|who you are|benefits|compensation|equal opportunity)$/i;
+
+const ATS_TECH_RE =
+  /\b(?:Senior Full-Stack Engineer|Full-Stack Engineer|Full-Stack|Software Engineer|Backend Engineer|Frontend Engineer|AWS|Amazon Web Services|ECS|Lambda|IAM|GCP|Google Cloud|Azure|Kubernetes|Docker|Terraform|Python|TypeScript|JavaScript|Java|Go|Golang|Rust|Node\.?js|React(?:\.js)?|Next\.?js|NestJS|FastAPI|LangChain|LangGraph|OpenAI|Claude(?: Code)?|Gemini|RAG|pgvector|PostgreSQL|MongoDB|Redis|Kafka|GraphQL|REST|CI\/CD|DevOps|MLOps|LLM|NLP|PyTorch|TensorFlow|Helm|Prometheus|Grafana|OAuth(?:2)?|OIDC|SAML|SSO|Active Directory|JWT|RBAC|SOC\s?2|HIPAA|ISO\s?13485|DICOM|WebGL|three\.js|Unity(?: WebGL)?|FDA(?:-cleared)?|VR|Authentication|Authorization|IAM)\b/gi;
+
+function cleanAtsTerm(raw: string): string | null {
+  const t = raw
+    .replace(/^[^A-Za-z0-9+#.]+|[^A-Za-z0-9+#.]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (t.length < 2 || t.length > 42) return null;
+  if (ATS_STOP.has(t.toLowerCase())) return null;
+  if (ATS_BOILERPLATE.test(t)) return null;
+  if (/^(position overview|key responsibilities|realize medical)\b/i.test(t))
+    return null;
+  // Drop noisy Title-Case JD chrome / sentence fragments.
+  if (
+    /\b(overview|responsibilities|requirements|qualifications|environments?)\b/i.test(
+      t,
+    ) &&
+    !/^(Active Directory|Amazon Web Services)$/i.test(t)
+  )
+    return null;
+  if (/^[A-Za-z]\.?$/.test(t)) return null;
+  return t;
+}
 
 /** Pull likely ATS keywords/phrases from a job description. */
 export function extractAtsKeywords(jdText: string, limit = 36): string[] {
@@ -485,40 +627,15 @@ export function extractAtsKeywords(jdText: string, limit = 36): string[] {
   if (text.length < 20) return [];
   const found: string[] = [];
   const push = (raw: string) => {
-    const t = raw.replace(/^[^A-Za-z0-9+#.]+|[^A-Za-z0-9+#.]+$/g, "").trim();
-    if (t.length < 2 || t.length > 48) return;
-    if (ATS_STOP.has(t.toLowerCase())) return;
+    const t = cleanAtsTerm(raw);
+    if (!t) return;
     if (!found.some((x) => x.toLowerCase() === t.toLowerCase())) found.push(t);
   };
 
-  for (const m of text.matchAll(
-    /\b(?:AWS|GCP|Azure|Kubernetes|Docker|Terraform|Python|TypeScript|JavaScript|Java|Go|Rust|Node\.?js|React|Next\.?js|NestJS|FastAPI|LangChain|LangGraph|OpenAI|Gemini|RAG|pgvector|PostgreSQL|MongoDB|Redis|Kafka|GraphQL|REST|CI\/CD|DevOps|MLOps|LLM|NLP|PyTorch|TensorFlow|Helm|Prometheus|Grafana|OAuth|JWT|RBAC)\b/gi,
-  ))
-    push(m[0]);
+  // Curated tech / role matches only — avoids Title-Case JD chrome noise.
+  for (const m of text.matchAll(ATS_TECH_RE))
+    push(m[0].replace(/\s+/g, " "));
 
-  for (const m of text.matchAll(
-    /\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,3})\b/g,
-  )) {
-    if (
-      !/^(The|And|With|From|This|That|Your|Our|Job|Role|Team|Years|Experience)$/i.test(
-        m[1],
-      )
-    )
-      push(m[1]);
-  }
-
-  for (const m of text.matchAll(/[•\-]\s*([A-Za-z][A-Za-z0-9+.#\/ \-]{2,40})/g))
-    push(m[1].split(/[,:;]/)[0] || "");
-
-  const bag = text.toLowerCase();
-  for (const token of bag.split(/[^a-z0-9+#.]+/)) {
-    if (token.length >= 4 && token.length <= 24 && !ATS_STOP.has(token)) {
-      if (
-        /(?:js|sql|api|ops|cloud|data|ml|ai|agent|vector|embed)/.test(token)
-      )
-        push(token);
-    }
-  }
   return found.slice(0, limit);
 }
 
@@ -530,6 +647,230 @@ export interface AtsFitResult {
   method: "keyword";
 }
 
+function linePlain(line: ResumeTextRun[]): string {
+  return (line || []).map((r) => r.text || "").join("");
+}
+
+function isAtsDumpLine(text: string): boolean {
+  return /^\s*(ATS\s*focus|ATS\s*keywords?|Keyword\s*coverage)\s*:/i.test(text);
+}
+
+function isRoleTitleKeyword(term: string): boolean {
+  return /\b(engineer|developer|architect|manager|designer|scientist|analyst)\b/i.test(
+    term,
+  );
+}
+
+function groupKeywordsForSkills(terms: string[]): { label: string; items: string[] }[] {
+  const buckets: { label: string; test: RegExp; items: string[] }[] = [
+    {
+      label: "Cloud & Platform",
+      test: /^(AWS|Amazon Web Services|ECS|Lambda|IAM|GCP|Google Cloud|Azure|Kubernetes|Docker|Terraform|CI\/CD|DevOps)$/i,
+      items: [],
+    },
+    {
+      label: "Identity & Security",
+      test: /^(SSO|OIDC|SAML|OAuth(?:2)?|Active Directory|JWT|RBAC|Authentication|Authorization)$/i,
+      items: [],
+    },
+    {
+      label: "Compliance",
+      test: /^(SOC\s?2|HIPAA|ISO\s?13485|FDA(?:-cleared)?)$/i,
+      items: [],
+    },
+    {
+      label: "Graphics & Imaging",
+      test: /^(WebGL|three\.js|Unity(?: WebGL)?|DICOM|VR)$/i,
+      items: [],
+    },
+  ];
+  const other: string[] = [];
+  for (const term of terms) {
+    if (isRoleTitleKeyword(term)) continue;
+    const bucket = buckets.find((b) => b.test.test(term));
+    if (bucket) bucket.items.push(term);
+    else other.push(term);
+  }
+  const out = buckets
+    .filter((b) => b.items.length)
+    .map((b) => ({ label: b.label, items: b.items }));
+  if (other.length) out.push({ label: "Tools", items: other });
+  return out;
+}
+
+function naturalBulletForKeywords(chunk: string[], roleIndex: number): string {
+  const roles = chunk.filter(isRoleTitleKeyword);
+  const tools = chunk.filter((t) => !isRoleTitleKeyword(t));
+  const list =
+    tools.length === 0
+      ? ""
+      : tools.length === 1
+        ? tools[0]
+        : tools.length === 2
+          ? `${tools[0]} and ${tools[1]}`
+          : `${tools.slice(0, -1).join(", ")}, and ${tools[tools.length - 1]}`;
+  if (roles.length && !tools.length) {
+    return `Owned delivery aligned to ${roles[0]} expectations across product and platform work.`;
+  }
+  if (roles.length && tools.length) {
+    return `Operated with ${roles[0]} ownership while shipping work involving ${list}.`;
+  }
+  const templates = [
+    `Partnered across product and infrastructure on delivery involving ${list}.`,
+    `Shipped production features with ${list} in day-to-day engineering work.`,
+    `Collaborated on systems touching ${list} while keeping reliability and compliance in view.`,
+    `Supported end-to-end delivery where ${list} showed up in architecture and implementation.`,
+  ];
+  return templates[roleIndex % templates.length];
+}
+
+/**
+ * Weave missing JD keywords into Technical Skills and experience bullets
+ * naturally — never as an "ATS focus" dump line.
+ */
+export function weaveAtsKeywords(
+  doc: StructuredResume,
+  keywords: string[],
+): StructuredResume {
+  const cleaned = keywords
+    .map((k) => cleanAtsTerm(k))
+    .filter((k): k is string => !!k);
+  if (!cleaned.length && !(doc.sections || []).length) return doc;
+
+  const sections = (doc.sections || []).map((s) => ({
+    ...s,
+    lines: (s.lines || [])
+      .map((line) => line.map((r) => ({ ...r })))
+      .filter((line) => !isAtsDumpLine(linePlain(line))),
+  }));
+
+  let hay = plainTextFromStructured({ ...doc, sections }).toLowerCase();
+  const toAdd = cleaned.filter((k) => !hay.includes(k.toLowerCase()));
+  if (!toAdd.length) return { ...doc, sections };
+
+  let skills =
+    sections.find((s) =>
+      /skill|technolog|tool|stack|expertise/i.test(s.heading || ""),
+    ) || null;
+  if (!skills) {
+    skills = { id: "skills", heading: "Technical Skills", lines: [] };
+    sections.splice(Math.min(2, sections.length), 0, skills);
+  }
+
+  // Prefer role titles in experience bullets; tech terms mainly in skills.
+  const roleTerms = toAdd.filter(isRoleTitleKeyword);
+  const techTerms = toAdd.filter((t) => !isRoleTitleKeyword(t));
+  const skillCount = Math.max(1, Math.ceil(techTerms.length * 0.55));
+  const skillTerms = techTerms.slice(0, skillCount);
+  const experienceTerms = [...techTerms.slice(skillCount), ...roleTerms];
+
+  for (const group of groupKeywordsForSkills(skillTerms)) {
+    const existingIdx = skills.lines.findIndex((line) =>
+      new RegExp(`^\\s*${group.label}\\s*:`, "i").test(linePlain(line)),
+    );
+    const joined = group.items.join(", ");
+    if (existingIdx >= 0) {
+      const current = linePlain(skills.lines[existingIdx]);
+      const extras = group.items.filter(
+        (item) => !current.toLowerCase().includes(item.toLowerCase()),
+      );
+      if (extras.length) {
+        skills.lines[existingIdx] = [
+          { text: `${current.replace(/\s*$/, "")}, ${extras.join(", ")}`, bold: false },
+        ];
+      }
+    } else {
+      skills.lines.push([{ text: `${group.label}: ${joined}`, bold: false }]);
+    }
+  }
+
+  hay = plainTextFromStructured({ ...doc, sections }).toLowerCase();
+  const stillMissing = experienceTerms.filter(
+    (k) => !hay.includes(k.toLowerCase()),
+  );
+
+  if (stillMissing.length) {
+    const experience =
+      sections.find((s) =>
+        /experience|employment|work history|professional experience/i.test(
+          s.heading || "",
+        ),
+      ) || null;
+
+    if (experience) {
+      // Role headers are usually non-bullet lines with a date or company separator.
+      const roleBreaks: number[] = [];
+      experience.lines.forEach((line, idx) => {
+        const t = linePlain(line).trim();
+        if (!t) return;
+        if (/^[•\-\*]/.test(t)) return;
+        if (
+          /\|\s*.*(?:19|20)\d{2}/.test(t) ||
+          /(?:19|20)\d{2}\s*[–\-—]/.test(t) ||
+          /\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(?:19|20)\d{2}/i.test(
+            t,
+          )
+        ) {
+          roleBreaks.push(idx);
+        }
+      });
+
+      const chunks: string[][] = [];
+      const size = Math.max(2, Math.ceil(stillMissing.length / Math.max(roleBreaks.length, 1)));
+      for (let i = 0; i < stillMissing.length; i += size) {
+        chunks.push(stillMissing.slice(i, i + size));
+      }
+
+      if (roleBreaks.length) {
+        // Insert one natural bullet after the first bullet under each role (or right after header).
+        for (let r = 0; r < roleBreaks.length && r < chunks.length; r++) {
+          const start = roleBreaks[r];
+          const end =
+            r + 1 < roleBreaks.length ? roleBreaks[r + 1] : experience.lines.length;
+          let insertAt = start + 1;
+          for (let i = start + 1; i < end; i++) {
+            if (/^[•\-\*]/.test(linePlain(experience.lines[i]).trim())) {
+              insertAt = i + 1;
+              break;
+            }
+          }
+          const bullet = `• ${naturalBulletForKeywords(chunks[r], r)}`;
+          experience.lines.splice(insertAt, 0, [{ text: bullet, bold: false }]);
+          // Adjust later role break indexes after splice.
+          for (let j = r + 1; j < roleBreaks.length; j++) roleBreaks[j] += 1;
+        }
+        // Leftover chunks: fold into skills as Tools.
+        const leftover = chunks.slice(roleBreaks.length).flat();
+        if (leftover.length) {
+          skills.lines.push([
+            {
+              text: `Tools: ${leftover.join(", ")}`,
+              bold: false,
+            },
+          ]);
+        }
+      } else {
+        experience.lines.push([
+          {
+            text: `• ${naturalBulletForKeywords(stillMissing, 0)}`,
+            bold: false,
+          },
+        ]);
+      }
+    } else {
+      // No experience section — keep remaining terms in skills without ATS labeling.
+      const leftoverGroups = groupKeywordsForSkills(stillMissing);
+      for (const group of leftoverGroups) {
+        skills.lines.push([
+          { text: `${group.label}: ${group.items.join(", ")}`, bold: false },
+        ]);
+      }
+    }
+  }
+
+  return { ...doc, sections };
+}
+
 /** Keyword ATS fit of resume plain text against a JD. */
 export function scoreAtsFit(
   resumeText: string,
@@ -538,9 +879,10 @@ export function scoreAtsFit(
 ): AtsFitResult {
   const keywords = Array.from(
     new Map(
-      [...extractAtsKeywords(jdText), ...extraKeywords]
+      [...extractAtsKeywords(jdText), ...extraKeywords.map((k) => cleanAtsTerm(k) || "")]
         .map((k) => k.trim())
         .filter(Boolean)
+        .filter((k) => !ATS_BOILERPLATE.test(k) && !ATS_STOP.has(k.toLowerCase()))
         .map((k) => [k.toLowerCase(), k] as const),
     ).values(),
   ).slice(0, 40);
@@ -567,6 +909,8 @@ export interface Settings {
   scanTime: string;
   scanEnabled: boolean;
   aiBudget: number;
+  discoveryDefaultTitle?: string;
+  discoveryDefaultWorkplace?: WorkplaceType;
   discoveryTitle?: string;
   discoveryWorkplace?: WorkplaceType;
   discoveryPrompt?: string;
@@ -618,6 +962,7 @@ export interface AppState {
   resumes: Resume[];
   resumeLibrary: ResumeLibraryItem[];
   studioDrafts: StudioDraft[];
+  studioBatch?: StudioBatch | null;
   portfolio: Portfolio;
   sources: Source[];
   settings: Settings;
@@ -956,7 +1301,9 @@ export function composeResume(
     "EXPERIENCE",
     ...evidence.flatMap((e) => [
       `${e.role} | ${e.company}`,
-      `${e.start} – ${e.end}`,
+      ...(e.start || e.end
+        ? [[e.start, e.end].filter(Boolean).join(" – ")]
+        : []),
       e.text,
       "",
     ]),

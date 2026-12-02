@@ -1,195 +1,239 @@
 import PDFDocument from "pdfkit";
-import type { StructuredResume, ResumeTextRun } from "@jobnester/core";
+import type { StructuredResume } from "@jobnester/core";
+import { resumeLayout, runText, type ResumeBlock } from "./resume-layout.js";
 
-const SECTION =
-  /^(SUMMARY|PROFESSIONAL SUMMARY|SKILLS|TECHNICAL EXPERTISE|TECHNICAL SKILLS|EXPERIENCE|PROFESSIONAL EXPERIENCE|WORK EXPERIENCE|EDUCATION|PROJECTS|CERTIFICATIONS|COVER LETTER)$/i;
-
-function lineText(runs: ResumeTextRun[]) {
-  return (runs || []).map((r) => r.text || "").join("");
-}
-
-function isBullet(text: string) {
-  return /^(\u2022|-|\*|·)\s+/.test(text.trim());
-}
-
-function isContactish(text: string) {
-  return (
-    /@/.test(text) ||
-    /\+?\d[\d\s().-]{7,}\d/.test(text) ||
-    /linkedin\.com|github\.com|https?:\/\//i.test(text)
-  );
-}
-
-function writeRichLine(
-  pdf: InstanceType<typeof PDFDocument>,
-  runs: ResumeTextRun[],
-  opts: {
-    size: number;
-    width: number;
-    x: number;
-    bullet?: boolean;
-    align?: "left" | "center";
-    color?: string;
+const styles = {
+  title: {
+    size: 18,
+    before: 0,
+    after: 3,
+    color: "#0f172a",
+    bold: true,
+    align: "center" as const,
   },
-) {
-  const cleaned = (runs || [])
-    .map((r) => ({
-      text: String(r.text || "").replace(/^\u2022\s*/, ""),
-      bold: !!r.bold,
-    }))
-    .filter((r, i, arr) => r.text.length > 0 || i === arr.length - 1);
-
-  if (!cleaned.length) {
-    pdf.moveDown(0.1);
-    return;
+  subtitle: {
+    size: 10.5,
+    before: 0,
+    after: 5,
+    color: "#1e293b",
+    bold: true,
+    align: "center" as const,
+  },
+  contact: {
+    size: 9,
+    before: 0,
+    after: 1.5,
+    color: "#475569",
+    bold: false,
+    align: "center" as const,
+  },
+  heading: {
+    size: 10.5,
+    before: 14,
+    after: 6,
+    color: "#0f172a",
+    bold: true,
+    align: "left" as const,
+  },
+  role: {
+    size: 10.5,
+    before: 9,
+    after: 1.5,
+    color: "#0f172a",
+    bold: true,
+    align: "left" as const,
+  },
+  employer: {
+    size: 9.5,
+    before: 0,
+    after: 3.5,
+    color: "#475569",
+    bold: false,
+    align: "left" as const,
+  },
+  body: {
+    size: 10,
+    before: 0,
+    after: 3.5,
+    color: "#1f2937",
+    bold: false,
+    align: "left" as const,
+  },
+  list: {
+    size: 10,
+    before: 0,
+    after: 2.5,
+    color: "#1f2937",
+    bold: false,
+    align: "left" as const,
+  },
+} satisfies Record<
+  ResumeBlock["kind"],
+  {
+    size: number;
+    before: number;
+    after: number;
+    color: string;
+    bold: boolean;
+    align: "left" | "center";
   }
+>;
 
-  if (opts.bullet && cleaned[0]) {
-    cleaned[0] = {
-      ...cleaned[0],
-      text: `• ${cleaned[0].text.replace(/^[-*·]\s+/, "")}`,
-    };
-  }
-
-  const color = opts.color || "#111827";
-  for (let i = 0; i < cleaned.length; i++) {
-    const run = cleaned[i];
-    const last = i === cleaned.length - 1;
-    pdf.font(run.bold ? "Helvetica-Bold" : "Helvetica").fontSize(opts.size);
-    pdf.fillColor(color);
-    if (i === 0) {
-      pdf.text(run.text || " ", opts.x, pdf.y, {
-        width: opts.width,
-        align: opts.align || "left",
-        continued: !last,
-        lineGap: 1.5,
-      });
-    } else {
-      pdf.text(run.text || " ", {
-        continued: !last,
-        lineGap: 1.5,
-      });
-    }
-  }
-  pdf.moveDown(0.08);
-}
-
-/** Production PDF for structured resumes with section rules + bold ATS runs. */
-export function renderStructuredPdfkit(
-  doc: StructuredResume,
-): Promise<Buffer> {
+export function renderStructuredPdfkit(doc: StructuredResume): Promise<Buffer> {
+  const blocks = resumeLayout(doc);
   return new Promise((resolve, reject) => {
     const pdf = new PDFDocument({
       size: "LETTER",
       margins: { top: 40, bottom: 40, left: 48, right: 48 },
       info: {
-        Title: doc.title || "Resume",
+        Title: blocks[0]?.kind === "title" ? runText(blocks[0].runs) : "Resume",
         Author: "JobNester Resume Studio",
       },
     });
     const chunks: Buffer[] = [];
-    pdf.on("data", (b) => chunks.push(b));
+    pdf.on("data", (chunk) => chunks.push(chunk));
     pdf.on("end", () => resolve(Buffer.concat(chunks)));
     pdf.on("error", reject);
 
     const left = pdf.page.margins.left;
-    const width =
-      pdf.page.width - pdf.page.margins.left - pdf.page.margins.right;
+    const width = pdf.page.width - left - pdf.page.margins.right;
+    const font = (bold: boolean) => (bold ? "Helvetica-Bold" : "Helvetica");
+    const lineGap = 1.8;
 
-    const drawSectionRule = () => {
-      const y = pdf.y + 2;
-      pdf
-        .save()
-        .moveTo(left, y)
-        .lineTo(left + width, y)
-        .lineWidth(1.1)
-        .strokeColor("#111827")
-        .stroke()
-        .restore();
-      pdf.moveDown(0.4);
+    const writeRuns = (
+      runs: { text: string; bold?: boolean }[],
+      opts: {
+        size: number;
+        color: string;
+        forceBold?: boolean;
+        x: number;
+        width: number;
+        align: "left" | "center" | "right";
+        continued?: boolean;
+      },
+    ) => {
+      for (const [i, run] of runs.entries()) {
+        const last = i === runs.length - 1;
+        pdf
+          .font(font(!!opts.forceBold || !!run.bold))
+          .fontSize(opts.size)
+          .fillColor(opts.color);
+        if (i === 0) {
+          pdf.text(run.text || " ", opts.x, pdf.y, {
+            width: opts.width,
+            align: opts.align,
+            continued: !last || !!opts.continued,
+            lineGap,
+          });
+        } else {
+          pdf.text(run.text || " ", {
+            continued: !last || !!opts.continued,
+            lineGap,
+          });
+        }
+      }
     };
 
-    if (doc.title?.trim()) {
-      pdf
-        .font("Helvetica-Bold")
-        .fontSize(18)
-        .fillColor("#0f172a")
-        .text(doc.title.trim(), left, pdf.y, {
-          width,
-          align: "center",
-          lineGap: 2,
-        });
-      pdf.moveDown(0.25);
-    }
+    for (const [index, block] of blocks.entries()) {
+      const style = styles[block.kind];
+      const align = block.align || style.align;
+      const indent = block.marker ? 14 : 0;
+      const textWidth = width - indent;
+      const x = left + indent;
+      const keepWithNext =
+        block.kind === "heading" ||
+        block.kind === "role" ||
+        block.kind === "employer";
+      const reserve =
+        keepWithNext && blocks[index + 1]
+          ? block.kind === "role"
+            ? 36
+            : 24
+          : 0;
 
-    for (const section of doc.sections || []) {
-      const heading = (section.heading || "").trim();
-      if (heading) {
-        pdf.moveDown(0.45);
+      // Measure
+      const measureText = block.right
+        ? runText(block.runs)
+        : runText(block.runs);
+      const height = pdf
+        .font(font(true))
+        .fontSize(style.size)
+        .heightOfString(measureText || " ", {
+          width: block.right ? textWidth * 0.68 : textWidth,
+          lineGap,
+        });
+      const bottom = pdf.page.height - pdf.page.margins.bottom;
+      if (
+        pdf.y + style.before + height + style.after + reserve > bottom &&
+        style.before + height + style.after + reserve <
+          bottom - pdf.page.margins.top
+      )
+        pdf.addPage();
+
+      if (pdf.y > pdf.page.margins.top) pdf.y += style.before;
+      const startY = pdf.y;
+
+      if (block.marker) {
         pdf
-          .font("Helvetica-Bold")
-          .fontSize(10.5)
-          .fillColor("#0f172a")
-          .text(heading.toUpperCase(), left, pdf.y, {
-            width,
-            characterSpacing: 0.8,
+          .font(font(false))
+          .fontSize(style.size)
+          .fillColor(style.color)
+          .text(block.marker, left, startY, {
+            width: 12,
+            lineBreak: false,
           });
-        drawSectionRule();
+        pdf.y = startY;
       }
 
-      for (const line of section.lines || []) {
-        const raw = lineText(line);
-        const trimmed = raw.trim();
-        if (!trimmed) {
-          pdf.moveDown(0.06);
-          continue;
-        }
-        if (SECTION.test(trimmed) && !heading) {
-          pdf.moveDown(0.4);
-          pdf
-            .font("Helvetica-Bold")
-            .fontSize(10.5)
-            .fillColor("#0f172a")
-            .text(trimmed.toUpperCase(), left, pdf.y, {
-              width,
-              characterSpacing: 0.8,
-            });
-          drawSectionRule();
-          continue;
-        }
-
-        if (isBullet(trimmed)) {
-          writeRichLine(pdf, line, {
-            size: 10,
-            width: width - 8,
-            x: left + 4,
-            bullet: true,
-          });
-          continue;
-        }
-
-        if (!heading && isContactish(trimmed) && trimmed.length < 180) {
-          writeRichLine(pdf, line, {
-            size: 9,
-            width,
-            x: left,
-            align: "center",
-            color: "#334155",
-          });
-          continue;
-        }
-
-        const looksLikeRole =
-          /\b(20\d{2}|Present)\b/i.test(trimmed) && trimmed.length < 140;
-        writeRichLine(pdf, line, {
-          size: looksLikeRole ? 10.5 : 10,
-          width,
+      if (block.kind === "role" && block.right) {
+        const dateWidth = Math.min(150, width * 0.32);
+        const leftWidth = width - dateWidth - 8;
+        writeRuns(block.runs, {
+          size: style.size,
+          color: style.color,
+          forceBold: true,
           x: left,
-          color: "#111827",
+          width: leftWidth,
+          align: "left",
+        });
+        const afterLeft = pdf.y;
+        pdf.y = startY;
+        pdf
+          .font(font(false))
+          .fontSize(style.size - 0.5)
+          .fillColor("#334155")
+          .text(block.right, left + leftWidth + 8, startY, {
+            width: dateWidth,
+            align: "right",
+            lineGap,
+          });
+        pdf.y = Math.max(afterLeft, pdf.y);
+      } else {
+        writeRuns(block.runs, {
+          size: style.size,
+          color: style.color,
+          forceBold: style.bold,
+          x,
+          width: textWidth,
+          align,
         });
       }
-    }
 
+      if (block.kind === "heading") {
+        const y = pdf.y + 2;
+        pdf
+          .save()
+          .strokeColor("#0f172a")
+          .lineWidth(1.15)
+          .moveTo(left, y)
+          .lineTo(left + width, y)
+          .stroke()
+          .restore();
+        pdf.y = y + 4;
+      }
+
+      pdf.y += style.after;
+    }
     pdf.end();
   });
 }

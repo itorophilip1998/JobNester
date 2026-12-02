@@ -36,7 +36,11 @@ async def generate_resume(data: GenerateRequest) -> ResumeResponse:
         "EXPERIENCE",
     ]
     for e in evidence:
-        lines.extend([f"{e.role} | {e.company}", f"{e.start} – {e.end}", e.text, ""])
+        lines.append(f"{e.role} | {e.company}")
+        dates = " – ".join(filter(None, (e.start, e.end)))
+        if dates:
+            lines.append(dates)
+        lines.extend([e.text, ""])
     letter = (
         f"Dear Hiring Team,\n\nI am applying for {job.title} at {job.company}. "
         f"My background includes {', '.join(skills[:5])}.\n\n"

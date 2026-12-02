@@ -9,9 +9,15 @@ import {
   Check,
   Link2,
   Mail,
+  Mic,
+  MicOff,
+  Wand2,
 } from "lucide-react";
 import {
   DISCOVER_TITLE_PRESETS,
+  canonicalUrl,
+  type StudioBatch,
+  type StudioBatchItem,
   masterCvText,
   portfolioDefaults,
   type AppState,
@@ -19,7 +25,7 @@ import {
   type PostedWithin,
   type WorkplaceType,
 } from "@jobnester/core";
-import { Badge, Button } from "../../ui/primitives";
+import { Badge, Button, Modal } from "../../ui/primitives";
 import { apiFetch } from "../../api-client";
 
 const API = process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "";
@@ -40,13 +46,46 @@ const LOADING_STEPS = [
   "Preparing preview",
 ] as const;
 
-type CrawlJob = Job & { crawlKey?: string; alreadySaved?: boolean };
+type CrawlJob = Job & {
+  crawlKey?: string;
+  alreadySaved?: boolean;
+  studioDraftId?: string;
+};
 
-function resolveTitlePreset(title: string) {
-  return (DISCOVER_TITLE_PRESETS as readonly string[]).includes(title)
-    ? title
-    : DISCOVER_TITLE_PRESETS[0];
+const jobKey = (job: Job) => canonicalUrl(job.url);
+
+function posting(job: Job) {
+  return {
+    company: job.company,
+    title: job.title,
+    location: job.location,
+    url: job.url,
+    description: job.description,
+    remote: job.remote,
+    workplaceType: job.workplaceType,
+    countries: job.countries,
+    worldwide: job.worldwide,
+    salary: job.salary,
+    salaryMin: job.salaryMin,
+    employment: job.employment,
+    technologies: job.technologies,
+    contactEmail: job.contactEmail || "",
+    source: job.source,
+    sourceId: job.sourceId,
+    postedAt: job.postedAt,
+  };
 }
+
+type SpeechRec = {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  start: () => void;
+  stop: () => void;
+  onresult: ((ev: any) => void) | null;
+  onerror: ((ev: any) => void) | null;
+  onend: (() => void) | null;
+};
 
 function initialSearchNotes(saved: string) {
   const lines = saved
@@ -107,10 +146,15 @@ export function DiscoverJobs({
   onReload?: () => Promise<void>;
 }) {
   const settings = s.settings;
-  const initialTitle = settings.discoveryTitle || "Fullstack Engineer";
-  const [title, setTitle] = useState(() => resolveTitlePreset(initialTitle));
+  const defaultTitle =
+    settings.discoveryDefaultTitle ||
+    settings.discoveryTitle ||
+    DISCOVER_TITLE_PRESETS[0];
+  const [title, setTitle] = useState(defaultTitle);
   const [workplace, setWorkplace] = useState<WorkplaceType>(
-    settings.discoveryWorkplace || "remote",
+    settings.discoveryDefaultWorkplace ||
+      settings.discoveryWorkplace ||
+      "remote",
   );
   const [postedWithin, setPostedWithin] = useState<PostedWithin>(
     settings.discoveryPostedWithin || "7d",
@@ -119,9 +163,11 @@ export function DiscoverJobs({
     initialSearchNotes(settings.discoveryPrompt || ""),
   );
   const resumeInput = useRef<HTMLInputElement>(null);
+  const recognitionRef = useRef<SpeechRec | null>(null);
   const [uploading, setUploading] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [listening, setListening] = useState(false);
   const [loadStep, setLoadStep] = useState(0);
   const [loadLabel, setLoadLabel] = useState("Preparing search…");
   const [showResults, setShowResults] = useState(false);
@@ -132,6 +178,73 @@ export function DiscoverJobs({
     cleaned: number;
   } | null>(null);
   const [error, setError] = useState("");
+  const [liveBatch, setLiveBatch] = useState<StudioBatch | null>(null);
+  const [showBatchRows, setShowBatchRows] = useState(true);
+  const [sourceResumeId, setSourceResumeId] = useState("");
+  const [descriptionItem, setDescriptionItem] =
+    useState<StudioBatchItem | null>(null);
+  const [description, setDescription] = useState("");
+  const [batchAction, setBatchAction] = useState(false);
+  const request = useRef<{ key: string; id: string } | null>(null);
+  const batch = DEMO ? s.studioBatch : liveBatch;
+  const batchActive = !!batch?.items.some(
+    (item) => item.status === "queued" || item.status === "running",
+  );
+  const batchItems = new Map(
+    batch?.items.map((item) => [jobKey(item.job), item]),
+  );
+  const library = s.resumeLibrary || [];
+  const sourceId =
+    sourceResumeId ||
+    library.find((resume) => resume.isDefault)?.id ||
+    library[0]?.id ||
+    "";
+  const displayJobs: CrawlJob[] =
+    showResults && crawlJobs.length
+      ? crawlJobs
+      : showBatchRows
+        ? batch?.items.map((item) => ({
+            ...item.job,
+            alreadySaved: item.saved,
+            studioDraftId: item.draftId || undefined,
+          })) || []
+        : [];
+  const selectedJobs = displayJobs.filter((job) => selected.has(jobKey(job)));
+  const unsavedSelected = selectedJobs.filter(
+    (job) => !job.alreadySaved && !batchItems.get(jobKey(job))?.saved,
+  );
+  const allSelected =
+    displayJobs.length > 0 &&
+    displayJobs.every((job) => selected.has(jobKey(job)));
+
+  useEffect(() => {
+    if (DEMO) return;
+    let cancelled = false;
+    const read = async () => {
+      try {
+        const response = await apiFetch(
+          `${API}/api/actions/studio.batch.status`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}",
+          },
+        );
+        if (response.ok) {
+          const data = await response.json();
+          if (!cancelled) setLiveBatch(data.batch);
+        }
+      } catch {
+        // The next poll can recover an interrupted connection.
+      }
+    };
+    void read();
+    const timer = window.setInterval(read, batchActive ? 2500 : 15000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [batch?.id, batchActive]);
 
   const masterResume =
     settings.masterResume ||
@@ -155,6 +268,58 @@ export function DiscoverJobs({
     }, 1400);
     return () => window.clearInterval(id);
   }, [scanning]);
+
+  useEffect(() => {
+    return () => {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        /* ignore */
+      }
+    };
+  }, []);
+
+  function toggleVoice() {
+    const SR =
+      typeof window !== "undefined"
+        ? (window as any).SpeechRecognition ||
+          (window as any).webkitSpeechRecognition
+        : null;
+    if (!SR) {
+      notify("Voice isn’t supported in this browser.");
+      return;
+    }
+    if (listening) {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        /* ignore */
+      }
+      setListening(false);
+      return;
+    }
+    const rec: SpeechRec = new SR();
+    recognitionRef.current = rec;
+    rec.continuous = false;
+    rec.interimResults = true;
+    rec.lang = "en-US";
+    rec.onresult = (ev: any) => {
+      let transcript = "";
+      for (let i = ev.resultIndex; i < ev.results.length; i++)
+        transcript += ev.results[i][0]?.transcript || "";
+      if (transcript.trim())
+        setPrompt((prev) => `${prev} ${transcript}`.trim());
+    };
+    rec.onerror = () => setListening(false);
+    rec.onend = () => setListening(false);
+    try {
+      rec.start();
+      setListening(true);
+    } catch {
+      notify("Could not start the microphone.");
+      setListening(false);
+    }
+  }
 
   async function uploadResume(file: File) {
     setUploading(true);
@@ -245,6 +410,7 @@ export function DiscoverJobs({
     setError("");
     setScanning(true);
     setShowResults(false);
+    setShowBatchRows(false);
     setCrawlJobs([]);
     setSelected(new Set());
     setCrawlStats(null);
@@ -266,11 +432,17 @@ export function DiscoverJobs({
       await new Promise((r) => setTimeout(r, DEMO ? 500 : 200));
       const nextTitle = crawled.title || title;
       const nextWorkplace = (crawled.workplace || workplace) as WorkplaceType;
-      setTitle(resolveTitlePreset(nextTitle));
+      setTitle(nextTitle);
       setWorkplace(nextWorkplace);
       setLoadStep(3);
       setLoadLabel("Preparing your preview list…");
-      const jobs: CrawlJob[] = Array.isArray(crawled.jobs) ? crawled.jobs : [];
+      const jobs: CrawlJob[] = Array.isArray(crawled.jobs)
+        ? [
+            ...new Map<string, CrawlJob>(
+              crawled.jobs.map((job: CrawlJob) => [jobKey(job), job]),
+            ).values(),
+          ]
+        : [];
       setCrawlJobs(jobs);
       setCrawlStats({
         crawled: Number(crawled.crawled || jobs.length),
@@ -281,7 +453,7 @@ export function DiscoverJobs({
           jobs
             .filter((j) => !j.alreadySaved)
             .slice(0, 10)
-            .map((j) => j.crawlKey || j.url),
+            .map(jobKey),
         ),
       );
       setShowResults(true);
@@ -322,67 +494,93 @@ export function DiscoverJobs({
   }
 
   function toggleSelectAll() {
-    const keys = crawlJobs
-      .filter((j) => !j.alreadySaved)
-      .map((j) => j.crawlKey || j.url);
-    setSelected((prev) =>
-      prev.size === keys.length ? new Set() : new Set(keys),
-    );
+    setSelected(allSelected ? new Set() : new Set(displayJobs.map(jobKey)));
   }
 
   async function saveSelected() {
-    const picks = crawlJobs.filter((j) =>
-      selected.has(j.crawlKey || j.url),
-    );
-    if (!picks.length) {
-      setError("Select at least one job to save.");
-      return;
-    }
+    if (!unsavedSelected.length) return;
     setSaving(true);
     setError("");
     try {
-      const body = await act(
-        "discovery.keep",
-        {
-          jobs: picks.map((j) => ({
-            company: j.company,
-            title: j.title,
-            location: j.location,
-            url: j.url,
-            description: j.description,
-            remote: j.remote,
-            workplaceType: j.workplaceType,
-            countries: j.countries,
-            worldwide: j.worldwide,
-            salary: j.salary,
-            salaryMin: j.salaryMin,
-            employment: j.employment,
-            technologies: j.technologies,
-            contactEmail: j.contactEmail || "",
-            source: j.source,
-            sourceId: j.sourceId,
-            postedAt: j.postedAt,
-          })),
-        },
-        `Saved ${picks.length} jobs to Applications`,
-      );
-      if (!body) throw Error("Could not save selected jobs.");
-      const saved = Array.isArray(body.savedIds) ? body.savedIds.length : picks.length;
+      const result = await act("discovery.keep", {
+        jobs: unsavedSelected.map(posting),
+      });
+      if (!result) throw Error("Could not save selected jobs.");
+      const saved = new Set(unsavedSelected.map(jobKey));
       setCrawlJobs((jobs) =>
-        jobs.map((j) =>
-          selected.has(j.crawlKey || j.url)
-            ? { ...j, alreadySaved: true }
-            : j,
+        jobs.map((job) =>
+          saved.has(jobKey(job)) ? { ...job, alreadySaved: true } : job,
         ),
       );
+      setLiveBatch(
+        (current) =>
+          current && {
+            ...current,
+            items: current.items.map((item) =>
+              saved.has(jobKey(item.job)) ? { ...item, saved: true } : item,
+            ),
+          },
+      );
       setSelected(new Set());
-      notify(`Saved ${saved} jobs — open Applications to review`);
-      if (onReload) await onReload();
+      notify(
+        `Saved ${result.savedIds?.length ?? saved.size} jobs to Applications`,
+      );
     } catch (e) {
       setError((e as Error).message);
-      notify((e as Error).message);
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function startBatch(jobs: CrawlJob[], regenerate = false) {
+    if (!sourceId || !jobs.length || batchAction || batchActive) return;
+    setBatchAction(true);
+    setError("");
+    const key = JSON.stringify([
+      sourceId,
+      regenerate,
+      ...jobs.map(jobKey).sort(),
+    ]);
+    if (request.current?.key !== key)
+      request.current = { key, id: crypto.randomUUID() };
+    try {
+      const result = await act("studio.batch.start", {
+        requestId: request.current.id,
+        libraryResumeId: sourceId,
+        jobs: jobs.map(posting),
+        regenerate,
+      });
+      if (!result?.batch) throw Error("Could not start resume generation.");
+      request.current = null;
+      setLiveBatch(result.batch);
+      notify("Resume batch started");
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBatchAction(false);
+    }
+  }
+
+  async function retryBatchItem(
+    item: StudioBatchItem,
+    jd?: string,
+    regenerate = false,
+  ) {
+    setBatchAction(true);
+    setError("");
+    try {
+      const result = await act("studio.batch.retry", {
+        itemId: item.id,
+        regenerate,
+        ...(jd ? { description: jd.trim() } : {}),
+      });
+      if (!result?.batch) throw Error("Could not retry resume generation.");
+      setLiveBatch(result.batch);
+      setDescriptionItem(null);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBatchAction(false);
     }
   }
 
@@ -391,8 +589,8 @@ export function DiscoverJobs({
     return m?.cvFit?.score ?? m?.score ?? 0;
   }
 
-  const locked = scanning || uploading || busy || saving;
-  const hasMatches = showResults && !scanning && crawlJobs.length > 0;
+  const locked = scanning || uploading || busy || saving || batchAction;
+  const hasMatches = !scanning && displayJobs.length > 0;
 
   return (
     <div className="discover-jobs discover-fill">
@@ -432,6 +630,11 @@ export function DiscoverJobs({
 
       {!hasMatches && (
         <div className="discover-stage">
+          {batch?.items.length && !scanning ? (
+            <Button small secondary onClick={() => setShowBatchRows(true)}>
+              View last resume batch
+            </Button>
+          ) : null}
           <div className="discover-filter-row">
             <label className="discover-filter-box">
               <span>Job Title</span>
@@ -441,7 +644,9 @@ export function DiscoverJobs({
                 aria-label="Job title"
                 onChange={(e) => setTitle(e.target.value)}
               >
-                {DISCOVER_TITLE_PRESETS.map((t) => (
+                {[
+                  ...new Set([...DISCOVER_TITLE_PRESETS, defaultTitle, title]),
+                ].map((t) => (
                   <option key={t} value={t}>
                     {t}
                   </option>
@@ -454,7 +659,9 @@ export function DiscoverJobs({
                 value={postedWithin}
                 disabled={locked}
                 aria-label="Posted date"
-                onChange={(e) => setPostedWithin(e.target.value as PostedWithin)}
+                onChange={(e) =>
+                  setPostedWithin(e.target.value as PostedWithin)
+                }
               >
                 {POSTED_OPTIONS.map((o) => (
                   <option key={o.value} value={o.value}>
@@ -476,6 +683,7 @@ export function DiscoverJobs({
                   key={w}
                   type="button"
                   className={workplace === w ? "active" : ""}
+                  aria-pressed={workplace === w}
                   disabled={locked}
                   onClick={() => setWorkplace(w)}
                 >
@@ -533,7 +741,7 @@ export function DiscoverJobs({
                 value={prompt}
                 disabled={locked}
                 maxLength={4000}
-                placeholder="Add search notes or paste a link"
+                placeholder="Add search notes, paste a link, or tap the mic to speak"
                 onChange={(e) => setPrompt(e.target.value)}
                 onKeyDown={(e) => {
                   if (
@@ -571,6 +779,19 @@ export function DiscoverJobs({
                   </ul>
                 )}
                 <div className="discover-chat-search">
+                  <button
+                    type="button"
+                    className={`discover-chat-mic${listening ? " hot" : ""}`}
+                    aria-label={listening ? "Stop voice" : "Voice input"}
+                    disabled={locked}
+                    onClick={toggleVoice}
+                  >
+                    {listening ? (
+                      <MicOff size={15} aria-hidden="true" />
+                    ) : (
+                      <Mic size={15} aria-hidden="true" />
+                    )}
+                  </button>
                   <Button disabled={locked} onClick={() => void scan()}>
                     {scanning ? (
                       <>
@@ -597,16 +818,15 @@ export function DiscoverJobs({
         <section className="panel discover-results">
           <div className="panel-header">
             <div>
-              <h2>Crawled listings</h2>
+              <h2>{showResults ? "Crawled listings" : "Resume batch"}</h2>
               <p>
                 {crawlStats
                   ? `Fetched ${crawlStats.crawled} · cleaned ${crawlStats.cleaned} · showing ${crawlJobs.length}`
-                  : `${crawlJobs.length} cleaned roles`}
-                . Select jobs to save into Applications.
+                  : `${displayJobs.length} jobs`}
+                . Select jobs to generate resumes or save to Applications.
               </p>
             </div>
             <div className="discover-results-actions">
-              <Badge tone="purple">{selected.size} selected</Badge>
               <Button
                 small
                 secondary
@@ -616,33 +836,44 @@ export function DiscoverJobs({
                   setSelected(new Set());
                   setCrawlStats(null);
                   setShowResults(false);
+                  setShowBatchRows(false);
                 }}
               >
                 New search
               </Button>
-              <Button
-                small
-                secondary
-                disabled={locked}
-                onClick={toggleSelectAll}
-              >
-                Select all
-              </Button>
-              <Button
-                small
-                disabled={locked || selected.size === 0}
-                onClick={() => void saveSelected()}
-              >
-                {saving ? "Saving…" : `Save ${selected.size || ""}`.trim()}
-              </Button>
             </div>
           </div>
+          {error && <p className="error-text studio-batch-progress">{error}</p>}
+          {batch && (
+            <p className="studio-batch-progress" role="status">
+              {batch.items.filter((item) => item.status === "ready").length} of{" "}
+              {batch.items.length} ready
+              {batch.items.some(
+                (item) =>
+                  item.status === "failed" ||
+                  item.status === "needs-description",
+              )
+                ? ` · ${batch.items.filter((item) => item.status === "failed" || item.status === "needs-description").length} need attention`
+                : ""}
+            </p>
+          )}
           <div className="discover-table-wrap">
             <table className="discover-table">
               <thead>
                 <tr>
                   <th>
-                    <span className="sr-only">Select</span>
+                    <input
+                      type="checkbox"
+                      aria-label="Select all jobs"
+                      checked={allSelected}
+                      ref={(input) => {
+                        if (input)
+                          input.indeterminate =
+                            !allSelected && selectedJobs.length > 0;
+                      }}
+                      disabled={locked}
+                      onChange={toggleSelectAll}
+                    />
                   </th>
                   <th>Job title</th>
                   <th>Company</th>
@@ -650,11 +881,16 @@ export function DiscoverJobs({
                   <th>Email</th>
                   <th>Apply link</th>
                   <th>Fit</th>
+                  <th>Resume</th>
                 </tr>
               </thead>
               <tbody>
-                {crawlJobs.map((job) => {
-                  const key = job.crawlKey || job.url;
+                {displayJobs.map((job) => {
+                  const key = jobKey(job);
+                  const item = batchItems.get(key);
+                  const draftId =
+                    item?.draftId || (!item ? job.studioDraftId : undefined);
+                  const isSaved = item?.saved || job.alreadySaved;
                   const fit = fitOf(job);
                   const email = job.contactEmail?.trim() || "";
                   return (
@@ -663,7 +899,7 @@ export function DiscoverJobs({
                         <input
                           type="checkbox"
                           checked={selected.has(key)}
-                          disabled={!!job.alreadySaved || locked}
+                          disabled={locked}
                           aria-label={`Select ${job.title}`}
                           onChange={() => toggleSelect(key)}
                         />
@@ -676,9 +912,7 @@ export function DiscoverJobs({
                         >
                           {job.title}
                         </button>
-                        {job.alreadySaved && (
-                          <Badge tone="green">Saved</Badge>
-                        )}
+                        {isSaved && <Badge tone="green">Saved</Badge>}
                       </td>
                       <td>{job.company}</td>
                       <td>
@@ -721,13 +955,145 @@ export function DiscoverJobs({
                           {fit}%
                         </Badge>
                       </td>
+                      <td className="studio-batch-cell">
+                        {item?.status === "queued" ||
+                        item?.status === "running" ? (
+                          <Badge tone="purple">
+                            {item.status === "queued" ? "Queued" : "Generating"}
+                          </Badge>
+                        ) : item?.status === "failed" ? (
+                          <>
+                            <span title={item.message}>Failed</span>
+                            <button
+                              type="button"
+                              className="text-button"
+                              disabled={locked}
+                              onClick={() => void retryBatchItem(item)}
+                            >
+                              Retry
+                            </button>
+                            {draftId && (
+                              <a
+                                className="discover-table-link"
+                                href={`/studio?draft=${encodeURIComponent(draftId)}`}
+                              >
+                                View previous
+                              </a>
+                            )}
+                          </>
+                        ) : draftId ? (
+                          <>
+                            <a
+                              className="discover-table-link"
+                              href={`/studio?draft=${encodeURIComponent(draftId)}`}
+                            >
+                              View
+                            </a>
+                            <button
+                              type="button"
+                              className="text-button"
+                              disabled={locked || batchActive || !sourceId}
+                              onClick={() =>
+                                item
+                                  ? void retryBatchItem(item, undefined, true)
+                                  : void startBatch([job], true)
+                              }
+                            >
+                              Regenerate
+                            </button>
+                          </>
+                        ) : item?.status === "needs-description" ? (
+                          <button
+                            type="button"
+                            className="text-button"
+                            disabled={locked}
+                            onClick={() => {
+                              setDescription("");
+                              setDescriptionItem(item);
+                            }}
+                          >
+                            Add job description
+                          </button>
+                        ) : (
+                          <span className="discover-table-muted">
+                            No resume
+                          </span>
+                        )}
+                      </td>
                     </tr>
                   );
                 })}
               </tbody>
             </table>
           </div>
+          {selectedJobs.length > 0 && (
+            <div
+              className="studio-batch-bar"
+              aria-label="Selected jobs actions"
+            >
+              <Badge tone="purple">{selectedJobs.length} selected</Badge>
+              <select
+                aria-label="Source resume"
+                value={sourceId}
+                disabled={locked}
+                onChange={(e) => setSourceResumeId(e.target.value)}
+              >
+                {!library.length && (
+                  <option value="">Upload a source resume in Studio</option>
+                )}
+                {library.map((resume) => (
+                  <option value={resume.id} key={resume.id}>
+                    {resume.name}
+                  </option>
+                ))}
+              </select>
+              <Button
+                secondary
+                small
+                disabled={locked || !unsavedSelected.length}
+                onClick={() => void saveSelected()}
+              >
+                {saving ? "Saving…" : "Save selected"}
+              </Button>
+              <Button
+                small
+                disabled={locked || batchActive || !sourceId}
+                onClick={() => void startBatch(selectedJobs)}
+              >
+                <Wand2 size={14} aria-hidden="true" /> Generate resumes
+              </Button>
+            </div>
+          )}
         </section>
+      )}
+      {descriptionItem && (
+        <Modal
+          title="Add job description"
+          onClose={() => setDescriptionItem(null)}
+        >
+          <form
+            className="form-stack"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void retryBatchItem(descriptionItem, description);
+            }}
+          >
+            <textarea
+              aria-label="Full job description"
+              rows={8}
+              maxLength={50000}
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+            />
+            {error && <p className="error-text">{error}</p>}
+            <Button
+              type="submit"
+              disabled={locked || description.trim().length < 80}
+            >
+              Generate resume
+            </Button>
+          </form>
+        </Modal>
       )}
     </div>
   );
