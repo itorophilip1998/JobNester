@@ -81,6 +81,7 @@ import {
   emptyState,
   canConfirmProfile,
   matchAll,
+  scoreAtsFit,
   composeResume,
   applyTransition,
   stages,
@@ -297,6 +298,10 @@ export default function Workspace({
   const [modal, setModal] = useState<string | null>(null);
   const [selected, setSelected] = useState<Job | null>(null);
   const [selectedResume, setSelectedResume] = useState<Resume | null>(null);
+  const selectedStudioDraftId = selected
+    ? s.applications.find((application) => application.jobId === selected.id)?.studioDraftId ||
+      s.studioDrafts.find((draft) => draft.jobId === selected.id)?.id
+    : undefined;
   const [selectedRecruiter, setSelectedRecruiter] = useState<
     AppState["recruiters"][number] | null
   >(null);
@@ -393,11 +398,26 @@ export default function Workspace({
     setBusy(true);
     try {
       if (DEMO) {
+        if (action === "studio.draft.open") {
+          const state = stateRef.current;
+          const draft = state.studioDrafts.find((entry) => entry.id === data.draftId);
+          if (!draft) throw Error("Resume draft not found.");
+          return {
+            draft,
+            versions: draft.jobId ? state.studioDrafts
+              .filter((entry) => entry.jobId === draft.jobId)
+              .map(({ id, createdAt }) => ({ id, createdAt })) : [],
+            atsFit: scoreAtsFit(draft.plainText, draft.jdText, draft.boldTerms),
+          };
+        }
+        if (action === "studio.batch.status") return { batch: stateRef.current.studioBatch || null };
         const next = demoAction(stateRef.current, action, data);
         stateRef.current = next;
         localStorage.setItem(storageKey, JSON.stringify(next));
         setS(next);
         if (success) notify(success);
+        if (action === "studio.batch.start" || action === "studio.batch.retry")
+          return { batch: next.studioBatch };
         if (action === "discovery.crawl") {
           const { rankDiscoverJobs } = await import("@jobnester/core");
           const applied = new Set(
@@ -421,6 +441,7 @@ export default function Workspace({
               ...j,
               crawlKey: `${j.source}:${j.sourceId}`,
               alreadySaved: next.applications.some((a) => a.jobId === j.id),
+              studioDraftId: next.studioDrafts.find((draft) => draft.jobId === j.id)?.id,
             })),
             sourceErrors: [],
           };
@@ -488,6 +509,20 @@ export default function Workspace({
           return {
             ok: true,
             ...((next as any).__lastSourceSuggest || { added: [], count: 0 }),
+          };
+        if (action === "source.resolve")
+          return {
+            ok: true,
+            ...((next as any).__lastSourceResolve || {
+              sources: [],
+              note: "",
+              method: "error",
+            }),
+          };
+        if (action === "source.add")
+          return {
+            ok: true,
+            ...((next as any).__lastSourceAdd || { added: [], count: 0 }),
           };
         return { ok: true };
       }
@@ -1502,6 +1537,13 @@ export default function Workspace({
           description={`${selected.company} · ${selected.title}`}
           onClose={() => setModal(null)}
         >
+          {selectedStudioDraftId && (
+            <p className="studio-application-resume">
+              <a className="btn secondary small" href={`/studio?draft=${encodeURIComponent(selectedStudioDraftId)}`}>
+                View Studio resume
+              </a>
+            </p>
+          )}
           <ApplicationForm
             app={s.applications.find((a) => a.jobId === selected.id)}
             job={selected}
@@ -2160,12 +2202,14 @@ function SettingsPanel({
   notify: (s: string) => void;
   onProfile: () => void;
 }) {
+  const SOURCE_PAGE = 10;
   const [settings, setSettings] = useState(s.settings);
   const [apiKey, setApiKey] = useState("");
   const [aiConfigured, setAiConfigured] = useState(!!s.aiConfigured);
   const [modeId, setModeId] = useState(s.modes[0]?.id || "fullstack");
   const m = s.modes.find((x) => x.id === modeId);
   const [editingMode, setEditingMode] = useState<CareerMode | null>(null);
+  const [sourceVisible, setSourceVisible] = useState(SOURCE_PAGE);
   const [editedDefaultRole, setEditedDefaultRole] = useState<string>();
   const [editedDefaultType, setEditedDefaultType] = useState<WorkplaceType>();
   const defaultRole =
@@ -2182,6 +2226,10 @@ function SettingsPanel({
     setSettings(s.settings);
     setAiConfigured(!!s.aiConfigured);
   }, [s.settings, s.aiConfigured]);
+
+  useEffect(() => {
+    setSourceVisible((n) => Math.min(Math.max(SOURCE_PAGE, n), s.sources.length || SOURCE_PAGE));
+  }, [s.sources.length]);
   const aiProvider: AiProvider = isAiProvider(String(settings.aiProvider))
     ? (settings.aiProvider as AiProvider)
     : "gemini";
@@ -2464,7 +2512,7 @@ function SettingsPanel({
               <Building2 size={19} />
             </div>
           </div>
-          {s.sources.map((source) => (
+          {s.sources.slice(0, sourceVisible).map((source) => (
             <div className="source-row" key={source.id}>
               <span className="mini-company">{initials(source.company)}</span>
               <div>
@@ -2489,59 +2537,157 @@ function SettingsPanel({
               </button>
             </div>
           ))}
+          {s.sources.length > SOURCE_PAGE && (
+            <div className="source-pagination">
+              <span>
+                Showing {Math.min(sourceVisible, s.sources.length)} of{" "}
+                {s.sources.length}
+              </span>
+              <div className="source-pagination-actions">
+                {sourceVisible < s.sources.length && (
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() =>
+                      setSourceVisible((n) =>
+                        Math.min(n + SOURCE_PAGE, s.sources.length),
+                      )
+                    }
+                  >
+                    View more
+                    {s.sources.length - sourceVisible > SOURCE_PAGE
+                      ? ` (+${SOURCE_PAGE})`
+                      : ` (+${s.sources.length - sourceVisible})`}
+                  </button>
+                )}
+                {sourceVisible > SOURCE_PAGE && (
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => setSourceVisible(SOURCE_PAGE)}
+                  >
+                    Show less
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
           <form
+            id="source-add-form"
             className="form-stack source-form"
             onSubmit={async (e) => {
               e.preventDefault();
               const form = e.currentTarget;
               const data = Object.fromEntries(new FormData(form));
-              if (
-                await act(
-                  "source.add",
-                  data,
-                  "Employer source added",
-                )
-              )
+              const result = await act("source.add", data);
+              if (!result) return;
+              const count = Number(result.count || 0);
+              if (count > 0) {
+                notify(
+                  result.note
+                    ? `${result.note} (${count} added)`
+                    : `Added ${count} employer source${count === 1 ? "" : "s"}`,
+                );
                 form.reset();
+              } else {
+                notify(
+                  result.note ||
+                    "Could not create a source from that input.",
+                );
+              }
             }}
           >
             <Field
-              label="Careers / board URL"
-              hint="Paste a Greenhouse, Lever, or Ashby board link — company & provider fill in automatically."
+              label="Job or careers URL"
+              hint="Paste any link (Greenhouse, LinkedIn, Indeed, Jobright, company careers). We’ll auto-pick and fix a crawlable source."
             >
               <input
                 name="url"
-                type="url"
-                placeholder="https://boards.greenhouse.io/acme"
+                placeholder="https://job-boards.greenhouse.io/… or linkedin.com/jobs/…"
               />
             </Field>
-            <div className="form-grid">
-              <Field label="Company">
-                <input name="company" placeholder="Acme (optional with URL)" />
-              </Field>
-              <Field label="Provider">
-                <select name="provider" defaultValue="">
-                  <option value="">Auto from URL</option>
-                  <option value="greenhouse">Greenhouse</option>
-                  <option value="lever">Lever</option>
-                  <option value="ashby">Ashby</option>
-                </select>
-              </Field>
+            <div className="source-form-actions">
+              <Button
+                type="button"
+                small
+                secondary
+                disabled={busy}
+                onClick={async () => {
+                  const form = document.getElementById(
+                    "source-add-form",
+                  ) as HTMLFormElement | null;
+                  if (!form) return;
+                  const url = String(
+                    new FormData(form).get("url") || "",
+                  ).trim();
+                  if (!url) {
+                    notify("Paste a URL first, then Auto-pick.");
+                    return;
+                  }
+                  const result = await act("source.resolve", {
+                    url,
+                    title: s.settings.discoveryTitle || "",
+                  });
+                  if (!result?.sources?.length) {
+                    notify(
+                      result?.note ||
+                        "Couldn’t auto-pick from that URL.",
+                    );
+                    return;
+                  }
+                  const first = result.sources[0];
+                  const company = form.elements.namedItem(
+                    "company",
+                  ) as HTMLInputElement | null;
+                  const provider = form.elements.namedItem(
+                    "provider",
+                  ) as HTMLSelectElement | null;
+                  const board = form.elements.namedItem(
+                    "board",
+                  ) as HTMLInputElement | null;
+                  if (company) company.value = first.company || "";
+                  if (provider) provider.value = first.provider || "";
+                  if (board) board.value = first.board || "";
+                  notify(
+                    result.note ||
+                      `Auto-picked ${first.company} (${first.provider}/${first.board})`,
+                  );
+                }}
+              >
+                <Wand2 size={14} />
+                Auto-pick
+              </Button>
+              <Button secondary type="submit" small disabled={busy}>
+                <Plus size={14} />
+                Add source
+              </Button>
             </div>
-            <Field
-              label="Board identifier"
-              hint="Slug only, or leave blank when you pasted a board URL above."
-            >
-              <input
-                name="board"
-                pattern="[a-zA-Z0-9_-]*"
-                placeholder="acme"
-              />
-            </Field>
-            <Button secondary type="submit" small>
-              <Plus size={14} />
-              Add source
-            </Button>
+            <details className="source-advanced">
+              <summary>Advanced (optional overrides)</summary>
+              <div className="form-grid">
+                <Field label="Company">
+                  <input name="company" placeholder="Optional override" />
+                </Field>
+                <Field label="Provider">
+                  <select name="provider" defaultValue="">
+                    <option value="">Auto</option>
+                    <option value="greenhouse">Greenhouse</option>
+                    <option value="lever">Lever</option>
+                    <option value="ashby">Ashby</option>
+                  </select>
+                </Field>
+              </div>
+              <Field
+                label="Board identifier"
+                hint="Only needed for manual adds — leave blank when using a URL."
+              >
+                <input
+                  name="board"
+                  pattern="[a-zA-Z0-9_-]*"
+                  placeholder="optional"
+                />
+              </Field>
+            </details>
           </form>
         </section>
         <section className="panel settings-section">

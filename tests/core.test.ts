@@ -20,6 +20,7 @@ import {
   plainTextFromStructured,
   applyBoldTerms,
   markdownFromStructured,
+  tailorStudioResumeForJob,
   type Job,
   type Profile,
   type Application,
@@ -501,4 +502,50 @@ test("emptyState includes resume library fields", () => {
   const s = emptyState();
   assert.ok(Array.isArray(s.resumeLibrary));
   assert.ok(Array.isArray(s.studioDrafts));
+});
+
+test("job-specific Studio tailoring ranks source bullets and ignores unsupported suggested claims", () => {
+  const source = structuredFromPlainText(
+    [
+      "Ada Lovelace",
+      "Software Engineer",
+      "SKILLS",
+      "PostgreSQL and Docker",
+      "ATS focus: AWS",
+      "EXPERIENCE",
+      "Backend Engineer | Jan 2020 - Present",
+      "Example Company | Remote",
+      "• Maintained Docker images",
+      "• Optimized PostgreSQL queries",
+      "Senior Engineer | Jan 2017 - Jan 2020",
+      "Prior Company | Remote",
+      "1. Planned an infrastructure upgrade",
+      "2. Created PostgreSQL dashboards",
+    ].join("\n"),
+  );
+  const suggested = structuredFromPlainText(
+    "Ada Lovelace\nEXPERIENCE\nBackend Engineer | Jan 2020 - Present\n" +
+      "• Operated AWS across production\n• Optimized PostgreSQL queries",
+  );
+  const result = tailorStudioResumeForJob(
+    source,
+    {
+      title: "Backend Engineer",
+      description:
+        "Backend Engineer needed for PostgreSQL and AWS. Manage production data services.",
+    },
+    suggested,
+  );
+  assert.match(result.plainText, /^Ada Lovelace\nBackend Engineer\n/);
+  assert.match(
+    result.plainText,
+    /Backend Engineer \| Jan 2020 - Present\nExample Company \| Remote\n• Optimized PostgreSQL queries\n• Maintained Docker images/,
+  );
+  assert.match(
+    result.plainText,
+    /1\. Planned an infrastructure upgrade\n2\. Created PostgreSQL dashboards/,
+  );
+  assert.doesNotMatch(result.plainText, /AWS/);
+  assert.ok(result.atsFit.missing.includes("AWS"));
+  assert.match(markdownFromStructured(result.structured), /\*\*PostgreSQL\*\*/);
 });

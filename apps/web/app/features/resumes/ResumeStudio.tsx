@@ -158,6 +158,7 @@ export function ResumeStudio({
   const [loadStep, setLoadStep] = useState(0);
   const [loadLabel, setLoadLabel] = useState("Preparing resume…");
   const [activeDraft, setActiveDraft] = useState<StudioDraft | null>(null);
+  const [versions, setVersions] = useState<{ id: string; createdAt: string }[]>([]);
   const [atsFit, setAtsFit] = useState<AtsFit | null>(null);
   const [editMode, setEditMode] = useState<"choose" | "manual" | "chat" | null>(
     null,
@@ -174,6 +175,29 @@ export function ResumeStudio({
   const fileRef = useRef<HTMLInputElement>(null);
   const previewUrlRef = useRef<string | null>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
+  const openAction = useRef(act);
+  openAction.current = act;
+
+  useEffect(() => {
+    const draftId = new URLSearchParams(window.location.search).get("draft");
+    if (!draftId) return;
+    let cancelled = false;
+    setScanning(true);
+    setLoadLabel("Opening resume draft…");
+    void openAction.current("studio.draft.open", { draftId }).then((result) => {
+      if (cancelled) return;
+      if (result?.draft) {
+        setActiveDraft(result.draft);
+        setVersions(result.versions || []);
+        setAtsFit(result.atsFit || null);
+        setShowResults(true);
+      } else {
+        setError("Could not open this resume draft.");
+      }
+      setScanning(false);
+    });
+    return () => { cancelled = true; };
+  }, []);
 
   function applyAtsFit(fit: any) {
     if (fit && typeof fit.score === "number") {
@@ -495,6 +519,9 @@ export function ResumeStudio({
   }
 
   function resetToCompose() {
+    if (new URLSearchParams(window.location.search).has("draft"))
+      window.history.replaceState(null, "", window.location.pathname);
+    setVersions([]);
     setShowResults(false);
     setPreviewLoading(false);
     setPreviewHtmlDoc(null);
@@ -830,9 +857,23 @@ export function ResumeStudio({
           <div className="panel-header">
             <div>
               <h2>Enriched resume</h2>
+              {activeDraft.jobId && <p>{activeDraft.name}</p>}
               <p>Live preview matches the downloadable PDF.</p>
             </div>
             <div className="discover-results-actions">
+              {activeDraft.jobId && (
+                <a href="/jobs" className="btn secondary small">Back to Discover</a>
+              )}
+              {versions.length > 1 && (
+                <select aria-label="Resume version" value={activeDraft.id}
+                  onChange={(e) => window.location.assign(`/studio?draft=${encodeURIComponent(e.target.value)}`)}>
+                  {versions.map((version, index) => (
+                    <option key={version.id} value={version.id}>
+                      {index === 0 ? "Latest" : `Version ${versions.length - index}`} · {new Date(version.createdAt).toLocaleString()}
+                    </option>
+                  ))}
+                </select>
+              )}
               <Button
                 small
                 secondary

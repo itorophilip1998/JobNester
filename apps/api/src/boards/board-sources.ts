@@ -76,6 +76,19 @@ export function uniqueBoards(list: BoardSpec[]): BoardSpec[] {
   return out;
 }
 
+const KNOWN_COMPANY_NAMES: Record<string, string> = {
+  accenturefederalservices: "Accenture Federal Services",
+  scaleai: "Scale AI",
+  "perplexity-ai": "Perplexity",
+  huggingface: "Hugging Face",
+};
+
+export function isAggregatorHost(host: string): boolean {
+  return /(^|\.)(linkedin\.com|indeed\.com|jobright\.ai|glassdoor\.com|ziprecruiter\.com|wellfound\.com|angel\.co|levels\.fyi|provn\.co|otta\.com|hired\.com)$/i.test(
+    host.replace(/^www\./, ""),
+  );
+}
+
 export function parseBoardUrl(raw: string): BoardSpec | null {
   const text = (raw || "").trim();
   if (!text) return null;
@@ -85,17 +98,17 @@ export function parseBoardUrl(raw: string): BoardSpec | null {
   } catch {
     return null;
   }
-  const host = url.hostname.toLowerCase();
+  const host = url.hostname.toLowerCase().replace(/^www\./, "");
   const path = url.pathname.replace(/\/+$/, "");
 
   // https://boards.greenhouse.io/{board}
-  // https://job-boards.greenhouse.io/{board}
-  let m = host.match(/^(?:job-)?boards\.greenhouse\.io$/i)
+  // https://job-boards.greenhouse.io/{board}/jobs/{id}?…
+  let m = /^(?:job-)?boards\.greenhouse\.io$/i.test(host)
     ? path.match(/^\/([a-zA-Z0-9_-]+)/)
     : null;
   if (m) {
     return {
-      company: titleCase(m[1]),
+      company: humanizeBoard(m[1]),
       provider: "greenhouse",
       board: m[1],
     };
@@ -105,17 +118,17 @@ export function parseBoardUrl(raw: string): BoardSpec | null {
   m = path.match(/\/v1\/boards\/([a-zA-Z0-9_-]+)/i);
   if (m && /greenhouse/i.test(host)) {
     return {
-      company: titleCase(m[1]),
+      company: humanizeBoard(m[1]),
       provider: "greenhouse",
       board: m[1],
     };
   }
 
-  // https://jobs.lever.co/{board}
-  m = host.match(/^jobs\.lever\.co$/i) ? path.match(/^\/([a-zA-Z0-9_-]+)/) : null;
+  // https://jobs.lever.co/{board}[/…]
+  m = /^jobs\.lever\.co$/i.test(host) ? path.match(/^\/([a-zA-Z0-9_-]+)/) : null;
   if (m) {
     return {
-      company: titleCase(m[1]),
+      company: humanizeBoard(m[1]),
       provider: "lever",
       board: m[1],
     };
@@ -125,19 +138,19 @@ export function parseBoardUrl(raw: string): BoardSpec | null {
   m = path.match(/\/v0\/postings\/([a-zA-Z0-9_-]+)/i);
   if (m && /lever/i.test(host)) {
     return {
-      company: titleCase(m[1]),
+      company: humanizeBoard(m[1]),
       provider: "lever",
       board: m[1],
     };
   }
 
-  // https://jobs.ashbyhq.com/{board}
-  m = host.match(/^jobs\.ashbyhq\.com$/i)
+  // https://jobs.ashbyhq.com/{board}[/…]
+  m = /^jobs\.ashbyhq\.com$/i.test(host)
     ? path.match(/^\/([a-zA-Z0-9_-]+)/)
     : null;
   if (m) {
     return {
-      company: titleCase(m[1]),
+      company: humanizeBoard(m[1]),
       provider: "ashby",
       board: m[1],
     };
@@ -147,7 +160,7 @@ export function parseBoardUrl(raw: string): BoardSpec | null {
   m = path.match(/\/job-board\/([a-zA-Z0-9_-]+)/i);
   if (m && /ashby/i.test(host)) {
     return {
-      company: titleCase(m[1]),
+      company: humanizeBoard(m[1]),
       provider: "ashby",
       board: m[1],
     };
@@ -156,7 +169,9 @@ export function parseBoardUrl(raw: string): BoardSpec | null {
   return null;
 }
 
-function titleCase(slug: string) {
+export function humanizeBoard(slug: string) {
+  const key = slug.toLowerCase();
+  if (KNOWN_COMPANY_NAMES[key]) return KNOWN_COMPANY_NAMES[key];
   return slug
     .replace(/[-_]+/g, " ")
     .replace(/\b\w/g, (c) => c.toUpperCase())

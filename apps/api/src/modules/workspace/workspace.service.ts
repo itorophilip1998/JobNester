@@ -7,6 +7,7 @@ import { Prisma } from "@prisma/client";
 import { z } from "zod";
 import {
   emptyState,
+  DISCOVER_STUDIO_BATCH_LIMIT,
   canConfirmProfile,
   matchAll,
   canonicalUrl,
@@ -46,6 +47,7 @@ import { db, json } from "../../common/prisma.js";
 import { queue } from "../../common/queue.js";
 import { aiRequest, ownerAiConfigured } from "../../ai/ai-client.js";
 import { crawlBoards } from "./discovery-crawl.js";
+import { getStudioBatch, retryStudioBatchItem, startStudioBatch, upsertDiscoveryJob } from "./studio-batches.js";
 import {
   looksLikeLinkedInTeaser,
   scrapeJobDescription,
@@ -61,6 +63,8 @@ import {
   CURATED_BOARDS,
   STARTER_SOURCES,
   boardsNotIn,
+  humanizeBoard,
+  isAggregatorHost,
   parseBoardUrl,
   toCrawlSource,
   uniqueBoards,
@@ -422,6 +426,26 @@ export function syncProfileFromPortfolio(
     confirmed: evidence.length ? true : profile.confirmed,
   };
 }
+const discoveryPosting = z.object({
+  company: short,
+  title: short,
+  location: z.string().max(200).default("Not specified"),
+  url: httpUrl,
+  description: z.string().max(50000),
+  remote: z.boolean().optional(),
+  workplaceType: z.enum(["remote", "hybrid", "onsite"]).optional(),
+  countries: z.array(z.string().max(100)).max(40).optional(),
+  worldwide: z.boolean().optional(),
+  salary: z.string().max(200).optional(),
+  salaryMin: z.number().nullable().optional(),
+  employment: z.string().max(100).optional(),
+  technologies: z.array(z.string().max(100)).max(100).optional(),
+  contactEmail: z.union([z.literal(""), z.email()]).nullable().optional(),
+  source: z.string().max(100),
+  sourceId: z.string().max(300),
+  postedAt: z.string().max(50).optional(),
+});
+
 const schemas: Record<string, z.ZodType> = {
   "profile.save": profileSchema,
   "mode.save": z.object({
@@ -475,31 +499,21 @@ const schemas: Record<string, z.ZodType> = {
     modeId: id.optional(),
   }),
   "discovery.keep": z.object({
-    jobs: z
-      .array(
-        z.object({
-          company: short,
-          title: short,
-          location: z.string().max(200).default("Not specified"),
-          url: httpUrl,
-          description: z.string().min(10).max(50000),
-          remote: z.boolean().optional(),
-          workplaceType: z.enum(["remote", "hybrid", "onsite"]).optional(),
-          countries: z.array(z.string().max(100)).max(40).optional(),
-          worldwide: z.boolean().optional(),
-          salary: z.string().max(200).optional(),
-          salaryMin: z.number().nullable().optional(),
-          employment: z.string().max(100).optional(),
-          technologies: z.array(z.string().max(100)).max(100).optional(),
-          contactEmail: z.union([z.literal(""), z.email()]).nullable().optional(),
-          source: z.string().max(100),
-          sourceId: z.string().max(300),
-          postedAt: z.string().max(50).optional(),
-        }),
-      )
-      .min(1)
-      .max(25),
+    jobs: z.array(discoveryPosting).min(1).max(DISCOVER_STUDIO_BATCH_LIMIT),
   }),
+  "studio.batch.start": z.object({
+    requestId: z.uuid(),
+    libraryResumeId: id,
+    jobs: z.array(discoveryPosting).min(1).max(DISCOVER_STUDIO_BATCH_LIMIT),
+    regenerate: z.boolean().default(false),
+  }),
+  "studio.batch.status": z.object({ batchId: id.optional() }),
+  "studio.batch.retry": z.object({
+    itemId: id,
+    description: z.string().trim().min(80).max(50000).optional(),
+    regenerate: z.boolean().default(false),
+  }),
+  "studio.draft.open": z.object({ draftId: id }),
   "discovery.save": z.object({
     title: z.string().trim().min(1).max(200).default("Fullstack Engineer"),
     workplace: z.enum(["remote", "hybrid", "onsite"]).default("remote"),
@@ -608,32 +622,17 @@ const schemas: Record<string, z.ZodType> = {
       url: z.string().trim().max(2000).default(""),
     })
     .superRefine((d, ctx) => {
-      const fromUrl = d.url ? parseBoardUrl(d.url) : null;
-      const fromBoard =
-        d.board && (d.board.includes("/") || d.board.includes("://"))
-          ? parseBoardUrl(d.board)
-          : null;
-      const board =
-        fromUrl?.board ||
-        fromBoard?.board ||
-        String(d.board || "").replace(/^.*\//, "");
-      const provider = d.provider || fromUrl?.provider || fromBoard?.provider;
-      if (!provider) {
-        ctx.addIssue({
-          code: "custom",
-          message: "Pick a provider or paste a Greenhouse/Lever/Ashby board URL.",
-          path: ["provider"],
-        });
-      }
-      if (!/^[a-zA-Z0-9_-]{1,100}$/.test(board)) {
-        ctx.addIssue({
-          code: "custom",
-          message:
-            "Board slug is required (or paste a careers board URL).",
-          path: ["board"],
-        });
-      }
+      if (d.url.trim() || d.board.trim()) return;
+      ctx.addIssue({
+        code: "custom",
+        message: "Paste a careers/job URL, or provide a board slug.",
+        path: ["url"],
+      });
     }),
+  "source.resolve": z.object({
+    url: z.string().trim().min(3).max(2000),
+    title: z.string().trim().max(200).default(""),
+  }),
   "source.suggest": z.object({
     count: z.number().int().min(1).max(20).default(10),
     title: z.string().trim().max(200).default(""),
@@ -689,7 +688,7 @@ const resumeRun = z.object({
   text: z.string().max(5000),
   bold: z.boolean().optional(),
 });
-const structuredResumeSchema = z.object({
+export const structuredResumeSchema = z.object({
   title: z.string().max(200).optional(),
   sections: z
     .array(
@@ -730,6 +729,7 @@ function mapLibraryItem(row: {
 
 function mapStudioDraft(row: {
   id: string;
+  jobId: string | null;
   libraryResumeId: string | null;
   name: string;
   jdUrl: string;
@@ -751,6 +751,7 @@ function mapStudioDraft(row: {
     : [];
   return {
     id: row.id,
+    jobId: row.jobId,
     libraryResumeId: row.libraryResumeId,
     name: row.name,
     jdUrl: row.jdUrl,
@@ -918,7 +919,12 @@ export class AppService {
     ] = await Promise.all([
       db.job.findMany({ orderBy: { discoveredAt: "desc" }, take: 5000 }),
       db.application.findMany({
-        include: { events: { orderBy: { at: "asc" } } },
+        include: {
+          events: { orderBy: { at: "asc" } },
+          job: { select: {
+            studioDrafts: { orderBy: { createdAt: "desc" }, take: 1, select: { id: true } },
+          } },
+        },
       }),
       db.resume.findMany({ orderBy: { createdAt: "desc" } }),
       db.source.findMany(),
@@ -968,7 +974,12 @@ export class AppService {
         hidden: j.hidden,
         discoveredAt: j.discoveredAt.toISOString(),
       })),
-      applications: JSON.parse(JSON.stringify(apps)),
+      applications: JSON.parse(JSON.stringify(
+        apps.map(({ job, ...application }) => ({
+          ...application,
+          studioDraftId: job.studioDrafts[0]?.id ?? null,
+        })),
+      )),
       resumes: JSON.parse(JSON.stringify(resumes)),
       resumeLibrary: resumeLibrary.map(mapLibraryItem),
       studioDrafts: studioDrafts.map(mapStudioDraft),
@@ -1521,39 +1532,37 @@ export class AppService {
         });
         break;
       }
+      case "source.resolve": {
+        return this.resolveSourceUrl(
+          d.url,
+          d.title ||
+            (o.settings as unknown as Settings).discoveryTitle ||
+            "",
+        );
+      }
       case "source.add": {
-        const fromUrl = d.url ? parseBoardUrl(d.url) : null;
-        const fromBoardField =
-          d.board && (d.board.includes("/") || d.board.includes("://"))
-            ? parseBoardUrl(d.board)
-            : null;
-        const provider =
-          d.provider || fromUrl?.provider || fromBoardField?.provider;
-        const board =
-          (fromUrl || fromBoardField)?.board ||
-          String(d.board || "")
-            .trim()
-            .replace(/^.*\//, "");
-        const company =
-          (d.company || "").trim() ||
-          fromUrl?.company ||
-          fromBoardField?.company ||
-          board;
-        if (
-          !provider ||
-          !/^[a-zA-Z0-9_-]{1,100}$/.test(board) ||
-          !company
-        ) {
+        const resolved = await this.resolveSourceSpecs({
+          url: d.url || "",
+          board: d.board || "",
+          provider: d.provider,
+          company: d.company || "",
+          title:
+            (o.settings as unknown as Settings).discoveryTitle || "",
+        });
+        if (!resolved.sources.length) {
           throw new BadRequestException(
-            "Provide a company plus board slug, or paste a Greenhouse/Lever/Ashby careers URL.",
+            resolved.note ||
+              "Could not turn that into a crawlable employer source. Try a Greenhouse, Lever, or Ashby board URL.",
           );
         }
-        await db.source.upsert({
-          where: { provider_board: { provider, board } },
-          update: { company, enabled: true },
-          create: { company, provider, board, enabled: true },
-        });
-        break;
+        const added = await upsertBoardSpecs(resolved.sources, true);
+        return {
+          ok: true,
+          added,
+          count: added.length,
+          note: resolved.note,
+          method: resolved.method,
+        };
       }
       case "source.suggest": {
         const existing = await db.source.findMany({
@@ -2129,6 +2138,23 @@ export class AppService {
           existingUrls,
           existingSourceKeys,
         });
+        const savedJobs = await db.job.findMany({
+          where: { url: { in: result.jobs.map((job) => canonicalUrl(job.url)) } },
+          select: {
+            id: true, url: true, application: { select: { id: true } },
+            studioDrafts: { orderBy: { createdAt: "desc" }, take: 1, select: { id: true } },
+          },
+        });
+        const jobsByUrl = new Map(savedJobs.map((job) => [job.url, job]));
+        const jobs = result.jobs.map((job) => {
+          const saved = jobsByUrl.get(canonicalUrl(job.url));
+          return {
+            ...job,
+            id: saved?.id || job.id,
+            alreadySaved: !!saved?.application,
+            studioDraftId: saved?.studioDrafts[0]?.id,
+          };
+        });
         await db.auditLog.create({
           data: {
             action: "discovery.crawl",
@@ -2150,7 +2176,7 @@ export class AppService {
           workplace,
           crawled: result.crawled,
           cleaned: result.cleaned,
-          jobs: result.jobs,
+          jobs,
           sourceErrors: result.sourceErrors,
           seededSources,
           expandedSources: expanded,
@@ -2159,83 +2185,71 @@ export class AppService {
       case "discovery.keep": {
         const profile = o.profile as unknown as Profile;
         const modes = o.modes as unknown as CareerMode[];
-        const saved: string[] = [];
-        const skipped: string[] = [];
-        for (const row of d.jobs as any[]) {
-          const url = canonicalUrl(row.url);
-          if (await db.job.findUnique({ where: { url } })) {
-            skipped.push(url);
-            continue;
+        return db.$transaction(async (tx) => {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(12012)`;
+          const savedIds: string[] = [];
+          const skipped: string[] = [];
+          for (const row of d.jobs) {
+            const job = await upsertDiscoveryJob(tx, row, profile, modes);
+            if (await tx.application.findUnique({ where: { jobId: job.id } })) {
+              skipped.push(row.url);
+              continue;
+            }
+            await tx.application.create({
+              data: {
+                jobId: job.id,
+                stage: "Saved",
+                contactEmail: row.contactEmail || null,
+                events: { create: { type: "saved", note: "Saved from Discover crawl" } },
+              },
+            });
+            savedIds.push(job.id);
           }
-          const now = new Date().toISOString();
-          const payload = matchAll(
-            {
-              id: "",
-              company: row.company,
-              title: row.title,
-              location: row.location || "Not specified",
-              url,
-              remote: !!row.remote,
-              workplaceType: row.workplaceType,
-              countries: row.countries || [],
-              worldwide: !!row.worldwide,
-              salary: row.salary || "Not disclosed",
-              salaryMin: row.salaryMin ?? null,
-              employment: row.employment || "Not specified",
-              technologies: row.technologies || [],
-              description: row.description,
-              contactEmail: row.contactEmail || null,
-              source: row.source || "Manual",
-              sourceId: row.sourceId || crypto.randomUUID(),
-              postedAt: row.postedAt || now,
-              discoveredAt: now,
-              active: true,
-              viewed: false,
-              hidden: false,
-              matches: {},
-            },
-            profile,
-            modes,
-          );
-          const created = await db.job.create({
+          await tx.auditLog.create({
             data: {
-              company: payload.company,
-              title: payload.title,
-              location: payload.location,
-              url,
-              fingerprint: fingerprint(payload),
-              payload: json(payload),
-              sightings: {
-                create: {
-                  provider: `${payload.source}`,
-                  externalId: payload.sourceId,
-                },
-              },
+              action: "discovery.keep",
+              metadata: json({ saved: savedIds.length, skipped: skipped.length }),
             },
           });
-          await db.application.create({
-            data: {
-              jobId: created.id,
-              stage: "Saved",
-              contactEmail: payload.contactEmail || null,
-              sendStatus: "none",
-              events: {
-                create: {
-                  type: "saved",
-                  note: "Saved from Discover crawl",
-                },
-              },
-            },
-          });
-          saved.push(created.id);
-        }
-        await db.auditLog.create({
-          data: {
-            action: "discovery.keep",
-            metadata: json({ saved: saved.length, skipped: skipped.length }),
-          },
-        });
-        return { ok: true, savedIds: saved, skipped };
+          return { ok: true, savedIds, skipped };
+        }, { timeout: 20000 });
+      }
+      case "studio.batch.start": {
+        const existing = await getStudioBatch(d.requestId);
+        if (existing) return { batch: existing };
+        const library = await this.hydrateLibraryResume(
+          d.libraryResumeId,
+          o.portfolioDraft as unknown as Portfolio,
+        );
+        if (!library || isPlaceholderResumeText(library.plainText))
+          throw new BadRequestException("Choose a Resume Studio library resume with readable text.");
+        return { batch: await startStudioBatch({
+          ...d,
+          source: mapLibraryItem(library).structured,
+          profile: o.profile as unknown as Profile,
+          modes: o.modes as unknown as CareerMode[],
+        }) };
+      }
+      case "studio.batch.status":
+        return { batch: await getStudioBatch(d.batchId) };
+      case "studio.batch.retry":
+        return { batch: await retryStudioBatchItem(d.itemId, d.description, d.regenerate) };
+      case "studio.draft.open": {
+        const draft = await db.studioDraft.findUnique({ where: { id: d.draftId } });
+        if (!draft) throw new NotFoundException("Resume draft not found.");
+        const versions = draft.jobId
+          ? await db.studioDraft.findMany({
+              where: { jobId: draft.jobId },
+              orderBy: { createdAt: "desc" },
+              select: { id: true, createdAt: true },
+            })
+          : [];
+        const mapped = mapStudioDraft(draft);
+        return {
+          draft: mapped,
+          versions,
+          atsFit: scoreAtsFit(mapped.plainText, mapped.jdText, mapped.boldTerms),
+        };
       }
       case "discovery.search": {
         // Back-compat: crawl preview is preferred; keep rank-after-scan for older clients.
@@ -2422,6 +2436,154 @@ export class AppService {
     });
     return { ok: true };
   }
+  async resolveSourceUrl(url: string, title = "") {
+    const local = parseBoardUrl(url);
+    if (local) {
+      return {
+        sources: [local],
+        note: `Detected ${local.provider} board “${local.board}”.`,
+        method: "parsed" as const,
+      };
+    }
+    try {
+      const resolved = await aiRequest(
+        "/v1/jobs/resolve-source",
+        { url, title, useAi: true },
+        z.object({
+          sources: z.array(
+            z.object({
+              company: z.string(),
+              provider: z.enum(["greenhouse", "lever", "ashby"]),
+              board: z.string(),
+            }),
+          ),
+          note: z.string().optional(),
+          method: z.string().optional(),
+        }),
+      );
+      const sources = uniqueBoards(
+        (resolved.sources || []).map((s) => ({
+          company: s.company,
+          provider: s.provider,
+          board: s.board,
+        })),
+      ).filter((s) => /^[a-zA-Z0-9_-]{1,100}$/.test(s.board));
+      if (sources.length) {
+        return {
+          sources,
+          note:
+            resolved.note ||
+            "Mapped that URL to crawlable employer boards.",
+          method: (resolved.method || "mapped") as string,
+        };
+      }
+    } catch {
+      /* fall through */
+    }
+    try {
+      const host = new URL(
+        /^https?:\/\//i.test(url) ? url : `https://${url}`,
+      ).hostname.replace(/^www\./, "");
+      if (isAggregatorHost(host)) {
+        const existing = await db.source.findMany({
+          select: { provider: true, board: true },
+        });
+        return {
+          sources: boardsNotIn(CURATED_BOARDS, existing, 3),
+          note: "Aggregator URLs aren’t direct ATS feeds — mapped to crawlable employer boards.",
+          method: "suggested",
+        };
+      }
+      const guess = host.split(".")[0].replace(/[^a-zA-Z0-9_-]/g, "");
+      if (guess) {
+        return {
+          sources: [
+            {
+              company: humanizeBoard(guess),
+              provider: "greenhouse" as const,
+              board: guess,
+            },
+          ],
+          note: `Guessed Greenhouse board “${guess}” from the site. Toggle it off if scans fail.`,
+          method: "suggested",
+        };
+      }
+    } catch {
+      /* ignore */
+    }
+    return {
+      sources: [] as BoardSpec[],
+      note: "Could not resolve that URL into a crawlable source.",
+      method: "error",
+    };
+  }
+
+  async resolveSourceSpecs(input: {
+    url: string;
+    board: string;
+    provider?: "greenhouse" | "lever" | "ashby";
+    company: string;
+    title?: string;
+  }) {
+    const url = (input.url || "").trim();
+    const boardField = (input.board || "").trim();
+    if (url || /:\/\//.test(boardField) || boardField.includes("/")) {
+      const target = url || boardField;
+      const resolved = await this.resolveSourceUrl(target, input.title || "");
+      if (resolved.sources.length) {
+        if (input.company.trim() && resolved.sources.length === 1) {
+          resolved.sources[0] = {
+            ...resolved.sources[0],
+            company: input.company.trim(),
+          };
+        }
+        if (input.provider && resolved.sources.length === 1) {
+          resolved.sources[0] = {
+            ...resolved.sources[0],
+            provider: input.provider,
+          };
+        }
+        return resolved;
+      }
+    }
+    if (
+      input.provider &&
+      /^[a-zA-Z0-9_-]{1,100}$/.test(boardField) &&
+      (input.company.trim() || boardField)
+    ) {
+      return {
+        sources: [
+          {
+            company: input.company.trim() || humanizeBoard(boardField),
+            provider: input.provider,
+            board: boardField,
+          },
+        ],
+        note: "Added employer board.",
+        method: "manual",
+      };
+    }
+    const fromBoard = parseBoardUrl(boardField);
+    if (fromBoard) {
+      return {
+        sources: [
+          {
+            ...fromBoard,
+            company: input.company.trim() || fromBoard.company,
+            provider: input.provider || fromBoard.provider,
+          },
+        ],
+        note: `Detected ${fromBoard.provider} board “${fromBoard.board}”.`,
+        method: "parsed",
+      };
+    }
+    return {
+      sources: [] as BoardSpec[],
+      note: "Paste a job/careers URL (LinkedIn, Indeed, Greenhouse, etc.) and we’ll auto-fix it.",
+      method: "error",
+    };
+  }
+
   async rematch(profile: Profile, modes: CareerMode[]) {
     const jobs = await db.job.findMany();
     for (const job of jobs)

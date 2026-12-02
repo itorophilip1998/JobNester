@@ -461,11 +461,18 @@ async def enrich_resume(data: dict[str, Any]) -> dict[str, Any]:
             break
     notes = str(data.get("notes") or "").strip()[:2000]
     use_ai = bool(data.get("useAi", True))
+    source_grounded = bool(data.get("sourceGrounded", False))
 
     if use_ai:
         try:
             parsed = await llm_json(
-                SYSTEM,
+                (
+                    "Rank the existing resume bullets for this job description. "
+                    "Use only exact source lines and keep each bullet under its existing role. "
+                    "Return only JSON with title and sections in the same structure as the input."
+                    if source_grounded
+                    else SYSTEM
+                ),
                 {
                     "resume": source,
                     "jobDescription": jd[:20000],
@@ -488,7 +495,8 @@ async def enrich_resume(data: dict[str, Any]) -> dict[str, Any]:
                 and "imported master resume file"
                 not in plain_text_of(enriched).lower()
             ):
-                enriched = _weave_missing_keywords(enriched, jd_keywords)
+                if not source_grounded:
+                    enriched = _weave_missing_keywords(enriched, jd_keywords)
                 enriched = _apply_bold_terms(enriched, bold_terms)
                 return {
                     **enriched,
@@ -505,7 +513,7 @@ async def enrich_resume(data: dict[str, Any]) -> dict[str, Any]:
                 pass
 
     # Deterministic fallback: keep structure, weave + bold ATS terms.
-    enriched = _weave_missing_keywords(source, jd_keywords)
+    enriched = source if source_grounded else _weave_missing_keywords(source, jd_keywords)
     enriched = _apply_bold_terms(enriched, bold_terms)
     return {
         **enriched,

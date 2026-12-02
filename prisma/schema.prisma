@@ -33,6 +33,8 @@ model Job {
  sightings SourceRecord[]
  application Application?
  resumes Resume[]
+ studioDrafts StudioDraft[]
+ studioBatchItems StudioBatchItem[]
  @@index([fingerprint])
 }
 model SourceRecord {
@@ -166,6 +168,7 @@ model ResumeLibraryItem {
  createdAt DateTime @default(now())
  updatedAt DateTime @updatedAt
  drafts StudioDraft[]
+ studioBatches StudioBatch[]
  @@index([isDefault])
 }
 model StudioDraft {
@@ -182,4 +185,35 @@ model StudioDraft {
  publishedAt DateTime?
  createdAt DateTime @default(now())
  updatedAt DateTime @updatedAt
+ jobId String?
+ job Job? @relation(fields:[jobId],references:[id],onDelete:SetNull)
+ batchItemKey String? @unique
+ batchItems StudioBatchItem[]
+ @@index([jobId, createdAt])
+}
+model StudioBatch {
+ id String @id
+ libraryResumeId String?
+ libraryResume ResumeLibraryItem? @relation(fields:[libraryResumeId],references:[id],onDelete:SetNull)
+ source Json
+ createdAt DateTime @default(now())
+ items StudioBatchItem[]
+}
+model StudioBatchItem {
+ id String @id @default(cuid())
+ batchId String
+ batch StudioBatch @relation(fields:[batchId],references:[id],onDelete:Cascade)
+ jobId String
+ job Job @relation(fields:[jobId],references:[id],onDelete:Cascade)
+ posting Json
+ description String
+ status String
+ message String @default("")
+ revision Int @default(0)
+ draftId String?
+ draft StudioDraft? @relation(fields:[draftId],references:[id],onDelete:SetNull)
+ updatedAt DateTime @updatedAt
+ @@unique([batchId, jobId])
+ @@index([jobId, status])
+ @@index([status, updatedAt])
 }

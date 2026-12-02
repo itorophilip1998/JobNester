@@ -202,6 +202,7 @@ export interface ApplicationEmailDraft {
   coverLetter: string;
 }
 export interface Application {
+  studioDraftId?: string | null;
   id: string;
   jobId: string;
   stage: Stage;
@@ -342,6 +343,7 @@ export interface ResumeLibraryItem {
 }
 export interface StudioDraft {
   id: string;
+  jobId?: string | null;
   libraryResumeId: string | null;
   name: string;
   jdUrl: string;
@@ -354,6 +356,103 @@ export interface StudioDraft {
   shareUrl?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+export type StudioBatchStatus =
+  "queued" | "running" | "ready" | "failed" | "needs-description";
+export const DISCOVER_STUDIO_BATCH_LIMIT = 40;
+export interface StudioBatchItem {
+  id: string;
+  job: Job;
+  status: StudioBatchStatus;
+  message: string;
+  draftId: string | null;
+  saved: boolean;
+}
+export interface StudioBatch {
+  id: string;
+  libraryResumeId: string | null;
+  items: StudioBatchItem[];
+}
+
+export function tailorStudioResumeForJob(
+  source: StructuredResume,
+  job: Pick<Job, "title" | "description">,
+  suggested?: StructuredResume,
+) {
+  const boldTerms = extractAtsKeywords(`${job.title}\n${job.description}`);
+  const text = (line: ResumeTextRun[]) => line.map((run) => run.text).join("");
+  const isBullet = (line: ResumeTextRun[]) =>
+    /^\s*(?:[•*·-]|\d+[.)])\s+/.test(text(line));
+  const canReorder = (line: ResumeTextRun[]) =>
+    /^\s*[•*·-]\s+/.test(text(line));
+  const target = job.title.trim();
+  const roleSections = source.sections.filter((section) =>
+    /experience|employment|work history/i.test(section.heading),
+  );
+  const verifiedTitle = roleSections.some((section) =>
+    section.lines.some(
+      (line) =>
+        !isBullet(line) &&
+        text(line)
+          .split(/\s+\|\s+|\s+\/\s+/)
+          .some((part) => part.trim().toLowerCase() === target.toLowerCase()),
+    ),
+  );
+  const sections = source.sections.map((section, index) => {
+    const lines = section.lines.filter(
+      (line) =>
+        !/^\s*(?:ATS focus|ATS keywords?|Keyword coverage)\s*:/i.test(
+          text(line),
+        ),
+    );
+    const suggestedOrder = new Map(
+      (
+        suggested?.sections.find((entry) => entry.id === section.id)?.lines ||
+        []
+      ).map((line, position) => [text(line), position]),
+    );
+    if (index === 0 && !section.heading && verifiedTitle) {
+      const headline = lines.findIndex((line) => text(line).trim());
+      if (
+        headline >= 0 &&
+        text(lines[headline]).length < 140 &&
+        /engineer|developer|architect|manager|designer|scientist|analyst/i.test(
+          text(lines[headline]),
+        ) &&
+        !/[@\d]|https?:\/\//i.test(text(lines[headline]))
+      )
+        lines[headline] = [{ text: target }];
+    }
+    const relevance = (line: ResumeTextRun[]) =>
+      boldTerms.filter((term) => containsTerm(text(line), term)).length;
+    for (let start = 0; start < lines.length;) {
+      if (!canReorder(lines[start])) {
+        start += 1;
+        continue;
+      }
+      let end = start + 1;
+      while (end < lines.length && canReorder(lines[end])) end += 1;
+      const ranked = lines
+        .slice(start, end)
+        .sort(
+          (a, b) =>
+            relevance(b) - relevance(a) ||
+            (suggestedOrder.get(text(a)) ?? Infinity) -
+              (suggestedOrder.get(text(b)) ?? Infinity),
+        );
+      lines.splice(start, end - start, ...ranked);
+      start = end;
+    }
+    return { ...section, lines };
+  });
+  const structured = applyBoldTerms({ ...source, sections }, boldTerms);
+  const plainText = plainTextFromStructured(structured);
+  return {
+    structured,
+    plainText,
+    boldTerms,
+    atsFit: scoreAtsFit(plainText, job.description, boldTerms),
+  };
 }
 export function plainTextFromStructured(doc: StructuredResume): string {
   const blocks: string[] = [];
@@ -863,6 +962,7 @@ export interface AppState {
   resumes: Resume[];
   resumeLibrary: ResumeLibraryItem[];
   studioDrafts: StudioDraft[];
+  studioBatch?: StudioBatch | null;
   portfolio: Portfolio;
   sources: Source[];
   settings: Settings;

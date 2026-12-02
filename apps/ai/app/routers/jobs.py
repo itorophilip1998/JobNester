@@ -5,6 +5,7 @@ from app.deps import authorize
 from app.schemas.common import AiCreds
 from app.services.job_fit import job_fit
 from app.services.search_intent import search_intent
+from app.services.resolve_source import resolve_source
 from app.services.suggest_sources import suggest_sources
 
 router = APIRouter(prefix="/v1/jobs", dependencies=[Depends(authorize)])
@@ -28,6 +29,12 @@ class SuggestSourcesRequest(AiCreds):
     title: str = Field(default="", max_length=200)
     prompt: str = Field(default="", max_length=2000)
     exclude: list[dict] = Field(default_factory=list)
+    useAi: bool = True
+
+
+class ResolveSourceRequest(AiCreds):
+    url: str = Field(min_length=3, max_length=2000)
+    title: str = Field(default="", max_length=200)
     useAi: bool = True
 
 
@@ -59,3 +66,8 @@ async def intent(data: SearchIntentRequest):
 @router.post("/suggest-sources")
 async def sources(data: SuggestSourcesRequest):
     return await suggest_sources(data.model_dump())
+
+
+@router.post("/resolve-source")
+async def resolve(data: ResolveSourceRequest):
+    return await resolve_source(data.model_dump())

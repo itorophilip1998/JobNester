@@ -25,6 +25,7 @@ class EnrichRequest(AiCreds):
     boldTerms: list[str] = Field(default_factory=list, max_length=40)
     notes: str = Field(default="", max_length=2000)
     useAi: bool = True
+    sourceGrounded: bool = False
 
 
 class EnrichResponse(StructuredResume):
