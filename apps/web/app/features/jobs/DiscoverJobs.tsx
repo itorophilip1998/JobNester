@@ -9,6 +9,8 @@ import {
   Check,
   Link2,
   Mail,
+  Mic,
+  MicOff,
 } from "lucide-react";
 import {
   DISCOVER_TITLE_PRESETS,
@@ -42,11 +44,16 @@ const LOADING_STEPS = [
 
 type CrawlJob = Job & { crawlKey?: string; alreadySaved?: boolean };
 
-function resolveTitlePreset(title: string) {
-  return (DISCOVER_TITLE_PRESETS as readonly string[]).includes(title)
-    ? title
-    : DISCOVER_TITLE_PRESETS[0];
-}
+type SpeechRec = {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  start: () => void;
+  stop: () => void;
+  onresult: ((ev: any) => void) | null;
+  onerror: ((ev: any) => void) | null;
+  onend: (() => void) | null;
+};
 
 function initialSearchNotes(saved: string) {
   const lines = saved
@@ -107,10 +114,15 @@ export function DiscoverJobs({
   onReload?: () => Promise<void>;
 }) {
   const settings = s.settings;
-  const initialTitle = settings.discoveryTitle || "Fullstack Engineer";
-  const [title, setTitle] = useState(() => resolveTitlePreset(initialTitle));
+  const defaultTitle =
+    settings.discoveryDefaultTitle ||
+    settings.discoveryTitle ||
+    DISCOVER_TITLE_PRESETS[0];
+  const [title, setTitle] = useState(defaultTitle);
   const [workplace, setWorkplace] = useState<WorkplaceType>(
-    settings.discoveryWorkplace || "remote",
+    settings.discoveryDefaultWorkplace ||
+      settings.discoveryWorkplace ||
+      "remote",
   );
   const [postedWithin, setPostedWithin] = useState<PostedWithin>(
     settings.discoveryPostedWithin || "7d",
@@ -119,9 +131,11 @@ export function DiscoverJobs({
     initialSearchNotes(settings.discoveryPrompt || ""),
   );
   const resumeInput = useRef<HTMLInputElement>(null);
+  const recognitionRef = useRef<SpeechRec | null>(null);
   const [uploading, setUploading] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [listening, setListening] = useState(false);
   const [loadStep, setLoadStep] = useState(0);
   const [loadLabel, setLoadLabel] = useState("Preparing search…");
   const [showResults, setShowResults] = useState(false);
@@ -155,6 +169,58 @@ export function DiscoverJobs({
     }, 1400);
     return () => window.clearInterval(id);
   }, [scanning]);
+
+  useEffect(() => {
+    return () => {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        /* ignore */
+      }
+    };
+  }, []);
+
+  function toggleVoice() {
+    const SR =
+      typeof window !== "undefined"
+        ? (window as any).SpeechRecognition ||
+          (window as any).webkitSpeechRecognition
+        : null;
+    if (!SR) {
+      notify("Voice isn’t supported in this browser.");
+      return;
+    }
+    if (listening) {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        /* ignore */
+      }
+      setListening(false);
+      return;
+    }
+    const rec: SpeechRec = new SR();
+    recognitionRef.current = rec;
+    rec.continuous = false;
+    rec.interimResults = true;
+    rec.lang = "en-US";
+    rec.onresult = (ev: any) => {
+      let transcript = "";
+      for (let i = ev.resultIndex; i < ev.results.length; i++)
+        transcript += ev.results[i][0]?.transcript || "";
+      if (transcript.trim())
+        setPrompt((prev) => `${prev} ${transcript}`.trim());
+    };
+    rec.onerror = () => setListening(false);
+    rec.onend = () => setListening(false);
+    try {
+      rec.start();
+      setListening(true);
+    } catch {
+      notify("Could not start the microphone.");
+      setListening(false);
+    }
+  }
 
   async function uploadResume(file: File) {
     setUploading(true);
@@ -266,7 +332,7 @@ export function DiscoverJobs({
       await new Promise((r) => setTimeout(r, DEMO ? 500 : 200));
       const nextTitle = crawled.title || title;
       const nextWorkplace = (crawled.workplace || workplace) as WorkplaceType;
-      setTitle(resolveTitlePreset(nextTitle));
+      setTitle(nextTitle);
       setWorkplace(nextWorkplace);
       setLoadStep(3);
       setLoadLabel("Preparing your preview list…");
@@ -441,11 +507,13 @@ export function DiscoverJobs({
                 aria-label="Job title"
                 onChange={(e) => setTitle(e.target.value)}
               >
-                {DISCOVER_TITLE_PRESETS.map((t) => (
-                  <option key={t} value={t}>
-                    {t}
-                  </option>
-                ))}
+                {[...new Set([...DISCOVER_TITLE_PRESETS, defaultTitle, title])].map(
+                  (t) => (
+                    <option key={t} value={t}>
+                      {t}
+                    </option>
+                  ),
+                )}
               </select>
             </label>
             <label className="discover-filter-box">
@@ -476,6 +544,7 @@ export function DiscoverJobs({
                   key={w}
                   type="button"
                   className={workplace === w ? "active" : ""}
+                  aria-pressed={workplace === w}
                   disabled={locked}
                   onClick={() => setWorkplace(w)}
                 >
@@ -533,7 +602,7 @@ export function DiscoverJobs({
                 value={prompt}
                 disabled={locked}
                 maxLength={4000}
-                placeholder="Add search notes or paste a link"
+                placeholder="Add search notes, paste a link, or tap the mic to speak"
                 onChange={(e) => setPrompt(e.target.value)}
                 onKeyDown={(e) => {
                   if (
@@ -571,6 +640,19 @@ export function DiscoverJobs({
                   </ul>
                 )}
                 <div className="discover-chat-search">
+                  <button
+                    type="button"
+                    className={`discover-chat-mic${listening ? " hot" : ""}`}
+                    aria-label={listening ? "Stop voice" : "Voice input"}
+                    disabled={locked}
+                    onClick={toggleVoice}
+                  >
+                    {listening ? (
+                      <MicOff size={15} aria-hidden="true" />
+                    ) : (
+                      <Mic size={15} aria-hidden="true" />
+                    )}
+                  </button>
                   <Button disabled={locked} onClick={() => void scan()}>
                     {scanning ? (
                       <>

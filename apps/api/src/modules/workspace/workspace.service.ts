@@ -7,6 +7,7 @@ import { Prisma } from "@prisma/client";
 import { z } from "zod";
 import {
   emptyState,
+  canConfirmProfile,
   matchAll,
   canonicalUrl,
   fingerprint,
@@ -99,7 +100,8 @@ export { db, json } from "../../common/prisma.js";
 export { queue } from "../../common/queue.js";
 const postedWithin = z.enum(["any", "24h", "3d", "7d", "30d"]);
 const id = z.string().min(1).max(200);
-const short = z.string().trim().min(1).max(200);
+const profileText = z.string().trim().max(200);
+const short = profileText.min(1);
 const optional = z.string().max(5000).default("");
 const httpUrl = z
   .url()
@@ -117,20 +119,24 @@ const evidence = z.object({
   end: short,
   text: z.string().trim().min(1).max(10000),
 });
-const timezone = z.string().refine((s) => {
-  try {
-    new Intl.DateTimeFormat("en", { timeZone: s });
-    return true;
-  } catch {
-    return false;
-  }
-}, "Invalid timezone");
+const timezone = z
+  .string()
+  .trim()
+  .transform((value) => value || "UTC")
+  .refine((s) => {
+    try {
+      new Intl.DateTimeFormat("en", { timeZone: s });
+      return true;
+    } catch {
+      return false;
+    }
+  }, "Invalid timezone");
 const country = z
   .string()
   .trim()
-  .min(2)
   .max(100)
   .refine((s) => {
+    if (!s) return true;
     const regions = new Intl.DisplayNames(["en"], { type: "region" });
     for (let a = 65; a <= 90; a++)
       for (let b = 65; b <= 90; b++) {
@@ -141,12 +147,22 @@ const country = z
   }, "Use the English country name, e.g. United Kingdom or Canada");
 export const profileSchema = z
   .object({
-    name: short,
-    headline: short,
+    name: profileText,
+    headline: profileText,
     country,
     timezone,
     skills: z.array(short).max(100),
-    evidence: z.array(evidence).max(100),
+    evidence: z
+      .array(
+        evidence.extend({
+          company: profileText,
+          role: profileText,
+          start: profileText,
+          end: profileText,
+          text: z.string().trim().max(10000),
+        }),
+      )
+      .max(100),
     confirmed: z.boolean(),
     salaryMin: z.number().min(0).max(10000000),
     employment: short,
@@ -157,8 +173,8 @@ export const profileSchema = z
     portfolioUrl: optionalUrl.optional(),
   })
   .refine(
-    (p) => !p.confirmed || p.evidence.length > 0,
-    "Confirmed profiles need at least one experience record",
+    (p) => !p.confirmed || canConfirmProfile(p),
+    "Confirming your profile requires a name and complete experience details",
   );
 const portfolioSection = z.enum([
   "work",
@@ -306,7 +322,7 @@ const schemas: Record<string, z.ZodType> = {
     name: short,
     short,
     color: z.string().regex(/^#[a-fA-F0-9]{6}$/),
-    keywords: z.array(short).min(1).max(50),
+    keywords: z.array(short).max(50),
     titles: z.array(short).min(1).max(30),
     weights: z
       .object({
@@ -431,6 +447,8 @@ const schemas: Record<string, z.ZodType> = {
     scanTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
     scanEnabled: z.boolean(),
     aiBudget: z.number().min(0).max(1000),
+    discoveryDefaultTitle: short.optional(),
+    discoveryDefaultWorkplace: z.enum(["remote", "hybrid", "onsite"]).optional(),
     discoveryTitle: z.string().max(200).optional(),
     discoveryWorkplace: z.enum(["remote", "hybrid", "onsite"]).optional(),
     discoveryPrompt: z.string().max(4000).optional(),

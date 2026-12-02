@@ -2,6 +2,7 @@
 import { apiFetch, connectIntegration } from "../api-client";
 import { MasterCvStudio } from "../features/cv/MasterCvStudio";
 import { DiscoverJobs } from "../features/jobs/DiscoverJobs";
+import { MatchingSkills } from "./MatchingSkills";
 import {
   useAppAuth,
   LoginControl,
@@ -70,12 +71,15 @@ import {
   type Profile,
   type Portfolio,
   type CareerMode,
+  type WorkplaceType,
   AI_PROVIDERS,
+  DISCOVER_TITLE_PRESETS,
   modelsForProvider,
   defaultModelForProvider,
   isAiProvider,
   type AiProvider,
   emptyState,
+  canConfirmProfile,
   matchAll,
   composeResume,
   applyTransition,
@@ -1714,6 +1718,7 @@ function ProfileForm({
   const [p, setP] = useState(structuredClone(profile));
   const [raw, setRaw] = useState("");
   const [uploading, setUploading] = useState(false);
+  const canConfirm = canConfirmProfile(p);
   async function upload(file: File) {
     if (DEMO) {
       notify(
@@ -1747,42 +1752,25 @@ function ProfileForm({
       className="form-stack"
       onSubmit={(e) => {
         e.preventDefault();
-        if (!p.country.trim()) {
-          notify("Enter your actual work country.");
-          return;
-        }
-        if (
-          p.confirmed &&
-          (!p.evidence.length ||
-            p.evidence.some(
-              (x) => !x.text.trim() || !x.company.trim() || !x.role.trim(),
-            ))
-        ) {
-          notify(
-            "Add complete experience records before confirming your profile.",
-          );
-          return;
-        }
+        const timezone = p.timezone.trim() || "UTC";
         try {
-          new Intl.DateTimeFormat("en", { timeZone: p.timezone });
+          new Intl.DateTimeFormat("en", { timeZone: timezone });
         } catch {
           notify("Enter a valid timezone such as Europe/London.");
           return;
         }
-        onSave(p);
+        onSave({ ...p, timezone, confirmed: p.confirmed && canConfirm });
       }}
     >
       <div className="form-grid">
         <Field label="Full name">
           <input
-            required
             value={p.name}
             onChange={(e) => setP({ ...p, name: e.target.value })}
           />
         </Field>
         <Field label="Professional headline">
           <input
-            required
             value={p.headline}
             onChange={(e) => setP({ ...p, headline: e.target.value })}
           />
@@ -1810,18 +1798,16 @@ function ProfileForm({
         </Field>
         <Field
           label="Actual work country"
-          hint="Use your country of residence, not the employer’s country."
+          hint="Use your country of residence to check job eligibility."
         >
           <input
-            required
             placeholder="e.g. Canada"
             value={p.country}
             onChange={(e) => setP({ ...p, country: e.target.value })}
           />
         </Field>
-        <Field label="Timezone">
+        <Field label="Timezone" hint="Scheduled scans use UTC if left blank.">
           <input
-            required
             value={p.timezone}
             placeholder="Europe/London"
             onChange={(e) => setP({ ...p, timezone: e.target.value })}
@@ -1972,7 +1958,6 @@ function ProfileForm({
                 }
               >
                 <input
-                  required
                   value={record[key]}
                   onChange={(e) =>
                     setP({
@@ -1991,7 +1976,6 @@ function ProfileForm({
           </div>
           <Field label="Verified achievement or responsibility">
             <textarea
-              required
               rows={3}
               value={record.text}
               onChange={(e) =>
@@ -2010,12 +1994,20 @@ function ProfileForm({
       <label className="checkbox confirmation">
         <input
           type="checkbox"
-          checked={p.confirmed}
+          checked={p.confirmed && canConfirm}
+          disabled={!canConfirm}
           onChange={(e) => setP({ ...p, confirmed: e.target.checked })}
         />
         I have reviewed these facts. They accurately represent my professional
         experience.
       </label>
+      {!canConfirm && (
+        <p className="fine-print">
+          You can save now. To confirm your experience for CV generation, add
+          your name and complete each experience’s company, job title, and
+          achievement or responsibility.
+        </p>
+      )}
       <Button type="submit">
         <Check size={15} />
         Save profile & refresh matches
@@ -2169,6 +2161,18 @@ function SettingsPanel({
   const [modeId, setModeId] = useState(s.modes[0]?.id || "fullstack");
   const m = s.modes.find((x) => x.id === modeId);
   const [editingMode, setEditingMode] = useState<CareerMode | null>(null);
+  const [editedDefaultRole, setEditedDefaultRole] = useState<string>();
+  const [editedDefaultType, setEditedDefaultType] = useState<WorkplaceType>();
+  const defaultRole =
+    editedDefaultRole ??
+    (s.settings.discoveryDefaultTitle ||
+      s.settings.discoveryTitle ||
+      DISCOVER_TITLE_PRESETS[0]);
+  const defaultType =
+    editedDefaultType ??
+    s.settings.discoveryDefaultWorkplace ??
+    s.settings.discoveryWorkplace ??
+    "remote";
   useEffect(() => {
     setSettings(s.settings);
     setAiConfigured(!!s.aiConfigured);
@@ -2322,11 +2326,51 @@ function SettingsPanel({
           </div>
           <form
             className="form-stack"
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
-              act("settings.save", settings, "Discovery preferences saved");
+              const saved = await act(
+                "settings.save",
+                {
+                  ...settings,
+                  discoveryDefaultTitle:
+                    defaultRole.trim() || DISCOVER_TITLE_PRESETS[0],
+                  discoveryDefaultWorkplace: defaultType,
+                },
+                "Discovery preferences saved",
+              );
+              if (saved) {
+                setEditedDefaultRole(undefined);
+                setEditedDefaultType(undefined);
+              }
             }}
           >
+            <div className="form-grid">
+              <Field label="Default job role">
+                <input
+                  list="discovery-role-options"
+                  maxLength={200}
+                  value={defaultRole}
+                  onChange={(e) => setEditedDefaultRole(e.target.value)}
+                />
+              </Field>
+              <datalist id="discovery-role-options">
+                {DISCOVER_TITLE_PRESETS.map((role) => (
+                  <option key={role} value={role} />
+                ))}
+              </datalist>
+              <Field label="Default job type">
+                <select
+                  value={defaultType}
+                  onChange={(e) =>
+                    setEditedDefaultType(e.target.value as WorkplaceType)
+                  }
+                >
+                  <option value="remote">Remote</option>
+                  <option value="hybrid">Hybrid</option>
+                  <option value="onsite">Onsite</option>
+                </select>
+              </Field>
+            </div>
             <div className="form-grid">
               <Field label="Daily collection target">
                 <select
@@ -2503,20 +2547,18 @@ function SettingsPanel({
                   }
                 />
               </Field>
-              <Field label="Matching skills">
-                <input
-                  value={(editingMode || m).keywords.join(", ")}
-                  onChange={(e) =>
-                    setEditingMode({
-                      ...(editingMode || m),
-                      keywords: e.target.value
-                        .split(",")
-                        .map((t) => t.trim())
-                        .filter(Boolean),
-                    })
-                  }
-                />
-              </Field>
+              <MatchingSkills
+                key={m.id}
+                selected={(editingMode || m).keywords}
+                suggestions={[
+                  ...s.profile.skills,
+                  ...s.modes.flatMap((mode) => mode.keywords),
+                ]}
+                disabled={busy}
+                onChange={(keywords) =>
+                  setEditingMode({ ...(editingMode || m), keywords })
+                }
+              />
               <div className="form-grid">
                 {(["skills", "title", "evidence"] as const).map((k) => (
                   <Field key={k} label={`${k} weight (%)`}>
@@ -2549,7 +2591,7 @@ function SettingsPanel({
                 Weights must total 100. These affect fit scores, not
                 eligibility.
               </p>
-              <Button secondary type="submit" small>
+              <Button secondary type="submit" small disabled={busy}>
                 Save career mode
               </Button>
             </form>

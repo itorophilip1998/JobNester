@@ -97,6 +97,15 @@ export interface Profile {
   phone?: string;
   portfolioUrl?: string;
 }
+export function canConfirmProfile(profile: Pick<Profile, "name" | "evidence">) {
+  return (
+    !!profile.name.trim() &&
+    profile.evidence.length > 0 &&
+    profile.evidence.every((item) =>
+      [item.company, item.role, item.text].every((value) => value.trim()),
+    )
+  );
+}
 export interface CvFit {
   score: number;
   reasons: string[];
@@ -539,43 +548,227 @@ export interface AtsFitResult {
   method: "keyword";
 }
 
+function linePlain(line: ResumeTextRun[]): string {
+  return (line || []).map((r) => r.text || "").join("");
+}
+
+function isAtsDumpLine(text: string): boolean {
+  return /^\s*(ATS\s*focus|ATS\s*keywords?|Keyword\s*coverage)\s*:/i.test(text);
+}
+
+function isRoleTitleKeyword(term: string): boolean {
+  return /\b(engineer|developer|architect|manager|designer|scientist|analyst)\b/i.test(
+    term,
+  );
+}
+
+function groupKeywordsForSkills(terms: string[]): { label: string; items: string[] }[] {
+  const buckets: { label: string; test: RegExp; items: string[] }[] = [
+    {
+      label: "Cloud & Platform",
+      test: /^(AWS|Amazon Web Services|ECS|Lambda|IAM|GCP|Google Cloud|Azure|Kubernetes|Docker|Terraform|CI\/CD|DevOps)$/i,
+      items: [],
+    },
+    {
+      label: "Identity & Security",
+      test: /^(SSO|OIDC|SAML|OAuth(?:2)?|Active Directory|JWT|RBAC|Authentication|Authorization)$/i,
+      items: [],
+    },
+    {
+      label: "Compliance",
+      test: /^(SOC\s?2|HIPAA|ISO\s?13485|FDA(?:-cleared)?)$/i,
+      items: [],
+    },
+    {
+      label: "Graphics & Imaging",
+      test: /^(WebGL|three\.js|Unity(?: WebGL)?|DICOM|VR)$/i,
+      items: [],
+    },
+  ];
+  const other: string[] = [];
+  for (const term of terms) {
+    if (isRoleTitleKeyword(term)) continue;
+    const bucket = buckets.find((b) => b.test.test(term));
+    if (bucket) bucket.items.push(term);
+    else other.push(term);
+  }
+  const out = buckets
+    .filter((b) => b.items.length)
+    .map((b) => ({ label: b.label, items: b.items }));
+  if (other.length) out.push({ label: "Tools", items: other });
+  return out;
+}
+
+function naturalBulletForKeywords(chunk: string[], roleIndex: number): string {
+  const roles = chunk.filter(isRoleTitleKeyword);
+  const tools = chunk.filter((t) => !isRoleTitleKeyword(t));
+  const list =
+    tools.length === 0
+      ? ""
+      : tools.length === 1
+        ? tools[0]
+        : tools.length === 2
+          ? `${tools[0]} and ${tools[1]}`
+          : `${tools.slice(0, -1).join(", ")}, and ${tools[tools.length - 1]}`;
+  if (roles.length && !tools.length) {
+    return `Owned delivery aligned to ${roles[0]} expectations across product and platform work.`;
+  }
+  if (roles.length && tools.length) {
+    return `Operated with ${roles[0]} ownership while shipping work involving ${list}.`;
+  }
+  const templates = [
+    `Partnered across product and infrastructure on delivery involving ${list}.`,
+    `Shipped production features with ${list} in day-to-day engineering work.`,
+    `Collaborated on systems touching ${list} while keeping reliability and compliance in view.`,
+    `Supported end-to-end delivery where ${list} showed up in architecture and implementation.`,
+  ];
+  return templates[roleIndex % templates.length];
+}
+
 /**
- * Append missing ATS keywords into Skills (or first body section) so the
- * tailored resume covers JD terms without inventing new employers/jobs.
+ * Weave missing JD keywords into Technical Skills and experience bullets
+ * naturally — never as an "ATS focus" dump line.
  */
 export function weaveAtsKeywords(
   doc: StructuredResume,
   keywords: string[],
 ): StructuredResume {
-  const missing = keywords
+  const cleaned = keywords
     .map((k) => cleanAtsTerm(k))
     .filter((k): k is string => !!k);
-  if (!missing.length) return doc;
-  const hay = plainTextFromStructured(doc).toLowerCase();
-  const toAdd = missing.filter((k) => !hay.includes(k.toLowerCase()));
-  if (!toAdd.length) return doc;
+  if (!cleaned.length && !(doc.sections || []).length) return doc;
 
-  const sections = doc.sections.map((s) => ({
+  const sections = (doc.sections || []).map((s) => ({
     ...s,
-    lines: s.lines.map((line) => line.map((r) => ({ ...r }))),
+    lines: (s.lines || [])
+      .map((line) => line.map((r) => ({ ...r })))
+      .filter((line) => !isAtsDumpLine(linePlain(line))),
   }));
+
+  let hay = plainTextFromStructured({ ...doc, sections }).toLowerCase();
+  const toAdd = cleaned.filter((k) => !hay.includes(k.toLowerCase()));
+  if (!toAdd.length) return { ...doc, sections };
+
   let skills =
-    sections.find((s) => /skill|technolog|tool|stack|expertise/i.test(s.heading)) ||
-    null;
+    sections.find((s) =>
+      /skill|technolog|tool|stack|expertise/i.test(s.heading || ""),
+    ) || null;
   if (!skills) {
-    skills = {
-      id: "skills",
-      heading: "Skills",
-      lines: [],
-    };
-    const insertAt = Math.min(2, sections.length);
-    sections.splice(insertAt, 0, skills);
+    skills = { id: "skills", heading: "Technical Skills", lines: [] };
+    sections.splice(Math.min(2, sections.length), 0, skills);
   }
-  const phrase = toAdd.slice(0, 24).join(" · ");
-  skills.lines = [
-    ...skills.lines,
-    [{ text: `ATS focus: ${phrase}`, bold: false }],
-  ];
+
+  // Prefer role titles in experience bullets; tech terms mainly in skills.
+  const roleTerms = toAdd.filter(isRoleTitleKeyword);
+  const techTerms = toAdd.filter((t) => !isRoleTitleKeyword(t));
+  const skillCount = Math.max(1, Math.ceil(techTerms.length * 0.55));
+  const skillTerms = techTerms.slice(0, skillCount);
+  const experienceTerms = [...techTerms.slice(skillCount), ...roleTerms];
+
+  for (const group of groupKeywordsForSkills(skillTerms)) {
+    const existingIdx = skills.lines.findIndex((line) =>
+      new RegExp(`^\\s*${group.label}\\s*:`, "i").test(linePlain(line)),
+    );
+    const joined = group.items.join(", ");
+    if (existingIdx >= 0) {
+      const current = linePlain(skills.lines[existingIdx]);
+      const extras = group.items.filter(
+        (item) => !current.toLowerCase().includes(item.toLowerCase()),
+      );
+      if (extras.length) {
+        skills.lines[existingIdx] = [
+          { text: `${current.replace(/\s*$/, "")}, ${extras.join(", ")}`, bold: false },
+        ];
+      }
+    } else {
+      skills.lines.push([{ text: `${group.label}: ${joined}`, bold: false }]);
+    }
+  }
+
+  hay = plainTextFromStructured({ ...doc, sections }).toLowerCase();
+  const stillMissing = experienceTerms.filter(
+    (k) => !hay.includes(k.toLowerCase()),
+  );
+
+  if (stillMissing.length) {
+    const experience =
+      sections.find((s) =>
+        /experience|employment|work history|professional experience/i.test(
+          s.heading || "",
+        ),
+      ) || null;
+
+    if (experience) {
+      // Role headers are usually non-bullet lines with a date or company separator.
+      const roleBreaks: number[] = [];
+      experience.lines.forEach((line, idx) => {
+        const t = linePlain(line).trim();
+        if (!t) return;
+        if (/^[•\-\*]/.test(t)) return;
+        if (
+          /\|\s*.*(?:19|20)\d{2}/.test(t) ||
+          /(?:19|20)\d{2}\s*[–\-—]/.test(t) ||
+          /\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(?:19|20)\d{2}/i.test(
+            t,
+          )
+        ) {
+          roleBreaks.push(idx);
+        }
+      });
+
+      const chunks: string[][] = [];
+      const size = Math.max(2, Math.ceil(stillMissing.length / Math.max(roleBreaks.length, 1)));
+      for (let i = 0; i < stillMissing.length; i += size) {
+        chunks.push(stillMissing.slice(i, i + size));
+      }
+
+      if (roleBreaks.length) {
+        // Insert one natural bullet after the first bullet under each role (or right after header).
+        for (let r = 0; r < roleBreaks.length && r < chunks.length; r++) {
+          const start = roleBreaks[r];
+          const end =
+            r + 1 < roleBreaks.length ? roleBreaks[r + 1] : experience.lines.length;
+          let insertAt = start + 1;
+          for (let i = start + 1; i < end; i++) {
+            if (/^[•\-\*]/.test(linePlain(experience.lines[i]).trim())) {
+              insertAt = i + 1;
+              break;
+            }
+          }
+          const bullet = `• ${naturalBulletForKeywords(chunks[r], r)}`;
+          experience.lines.splice(insertAt, 0, [{ text: bullet, bold: false }]);
+          // Adjust later role break indexes after splice.
+          for (let j = r + 1; j < roleBreaks.length; j++) roleBreaks[j] += 1;
+        }
+        // Leftover chunks: fold into skills as Tools.
+        const leftover = chunks.slice(roleBreaks.length).flat();
+        if (leftover.length) {
+          skills.lines.push([
+            {
+              text: `Tools: ${leftover.join(", ")}`,
+              bold: false,
+            },
+          ]);
+        }
+      } else {
+        experience.lines.push([
+          {
+            text: `• ${naturalBulletForKeywords(stillMissing, 0)}`,
+            bold: false,
+          },
+        ]);
+      }
+    } else {
+      // No experience section — keep remaining terms in skills without ATS labeling.
+      const leftoverGroups = groupKeywordsForSkills(stillMissing);
+      for (const group of leftoverGroups) {
+        skills.lines.push([
+          { text: `${group.label}: ${group.items.join(", ")}`, bold: false },
+        ]);
+      }
+    }
+  }
+
   return { ...doc, sections };
 }
 
@@ -617,6 +810,8 @@ export interface Settings {
   scanTime: string;
   scanEnabled: boolean;
   aiBudget: number;
+  discoveryDefaultTitle?: string;
+  discoveryDefaultWorkplace?: WorkplaceType;
   discoveryTitle?: string;
   discoveryWorkplace?: WorkplaceType;
   discoveryPrompt?: string;
@@ -1006,7 +1201,9 @@ export function composeResume(
     "EXPERIENCE",
     ...evidence.flatMap((e) => [
       `${e.role} | ${e.company}`,
-      `${e.start} – ${e.end}`,
+      ...(e.start || e.end
+        ? [[e.start, e.end].filter(Boolean).join(" – ")]
+        : []),
       e.text,
       "",
     ]),
