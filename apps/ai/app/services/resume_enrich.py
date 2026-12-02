@@ -132,6 +132,50 @@ def _apply_bold_terms(doc: dict[str, Any], terms: list[str]) -> dict[str, Any]:
     return out
 
 
+def _extract_jd_keywords(jd: str, limit: int = 36) -> list[str]:
+    import re
+
+    text = re.sub(r"\s+", " ", jd or "").strip()
+    found: list[str] = []
+
+    def push(raw: str) -> None:
+        t = re.sub(r"^[^A-Za-z0-9+#.]+|[^A-Za-z0-9+#.]+$", "", (raw or "").strip())
+        if len(t) < 2 or len(t) > 48:
+            return
+        if t.lower() in {
+            "the",
+            "and",
+            "with",
+            "from",
+            "this",
+            "that",
+            "your",
+            "our",
+            "job",
+            "role",
+            "team",
+            "years",
+            "experience",
+        }:
+            return
+        if not any(x.lower() == t.lower() for x in found):
+            found.append(t)
+
+    for m in re.finditer(
+        r"\b(?:AWS|GCP|Azure|Kubernetes|Docker|Terraform|Python|TypeScript|"
+        r"JavaScript|Java|Go|Rust|Node\.?js|React|Next\.?js|NestJS|FastAPI|"
+        r"LangChain|LangGraph|OpenAI|Gemini|RAG|pgvector|PostgreSQL|MongoDB|"
+        r"Redis|Kafka|GraphQL|REST|CI\/CD|DevOps|MLOps|LLM|NLP|PyTorch|"
+        r"TensorFlow|Helm|Prometheus|Grafana|OAuth|JWT|RBAC)\b",
+        text,
+        flags=re.I,
+    ):
+        push(m.group(0))
+    for m in re.finditer(r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,3})\b", text):
+        push(m.group(1))
+    return found[:limit]
+
+
 async def enrich_resume(data: dict[str, Any]) -> dict[str, Any]:
     source = _normalize_doc(data.get("resume") or {})
     if not source["sections"]:
@@ -144,6 +188,13 @@ async def enrich_resume(data: dict[str, Any]) -> dict[str, Any]:
         for t in (data.get("boldTerms") or [])
         if str(t).strip()
     ][:40]
+    # Auto-pull ATS keywords from the JD and merge for highlighting.
+    jd_keywords = _extract_jd_keywords(jd)
+    for term in jd_keywords:
+        if not any(t.lower() == term.lower() for t in bold_terms):
+            bold_terms.append(term)
+        if len(bold_terms) >= 40:
+            break
     notes = str(data.get("notes") or "").strip()[:2000]
     use_ai = bool(data.get("useAi", True))
 
@@ -180,16 +231,20 @@ async def enrich_resume(data: dict[str, Any]) -> dict[str, Any]:
                     if isinstance(parsed.get("changed"), list)
                     else [],
                     "method": "ai-enriched",
+                    "boldTerms": bold_terms,
+                    "atsKeywords": jd_keywords,
                 }
         except HTTPException:
             # Fall through to deterministic bold/pass-through when LLM unavailable.
             if data.get("apiKey") or data.get("provider"):
                 pass
 
-    # Deterministic fallback: keep structure, bold requested terms only.
+    # Deterministic fallback: keep structure, bold requested/ATS terms.
     enriched = _apply_bold_terms(source, bold_terms)
     return {
         **enriched,
-        "changed": [f"Emphasized: {', '.join(bold_terms)}"] if bold_terms else [],
+        "changed": [f"Emphasized: {', '.join(bold_terms[:12])}"] if bold_terms else [],
         "method": "structure-preserved",
+        "boldTerms": bold_terms,
+        "atsKeywords": jd_keywords,
     }

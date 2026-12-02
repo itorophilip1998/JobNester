@@ -5671,8 +5671,109 @@ tr:hover td {
   background: #f7f5f0;
   color: #1b1c20;
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.35);
-  white-space: pre-wrap;
-  font: 13px/1.55 ui-sans-serif, system-ui, -apple-system, sans-serif;
+  font: 13px/1.5 ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+.studio-preview-doc .studio-preview-h {
+  margin: 16px 0 6px;
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  border-bottom: 1.5px solid #1b1c20;
+  padding-bottom: 4px;
+}
+.studio-preview-doc .studio-preview-p {
+  margin: 0 0 4px;
+}
+.studio-preview-doc .studio-preview-bullet {
+  position: relative;
+  padding-left: 14px;
+  margin: 0 0 4px;
+}
+.studio-preview-doc .studio-preview-bullet::before {
+  content: "•";
+  position: absolute;
+  left: 0;
+}
+.studio-preview-doc .studio-preview-gap {
+  height: 8px;
+}
+.studio-preview-doc mark.ats-kw {
+  background: #ffe566;
+  color: #111;
+  font-weight: 700;
+  padding: 0 1px;
+}
+.studio-ats-panel {
+  display: grid;
+  grid-template-columns: 140px 1fr;
+  gap: 16px;
+  padding: 16px 18px;
+  border-bottom: 1px solid #262938;
+  align-items: start;
+}
+.studio-ats-score {
+  display: grid;
+  place-items: center;
+  text-align: center;
+  width: 120px;
+  height: 120px;
+  border-radius: 999px;
+  border: 3px solid #6b7cff;
+  background: #151822;
+}
+.studio-ats-score strong {
+  font-size: 28px;
+  line-height: 1;
+}
+.studio-ats-score span {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 4px;
+}
+.studio-ats-cols {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+  min-width: 0;
+}
+.studio-ats-cols h3 {
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.studio-ats-cols p {
+  margin: 0;
+  font-size: 12px;
+  color: var(--dim);
+}
+.studio-ats-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.studio-ats-tags span {
+  font-size: 11px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  border: 1px solid #34384a;
+}
+.studio-ats-tags span.ok {
+  background: color-mix(in srgb, #3ecf8e 18%, transparent);
+  border-color: color-mix(in srgb, #3ecf8e 45%, transparent);
+  color: #b6f0d2;
+}
+.studio-ats-tags span.gap {
+  background: color-mix(in srgb, #f0b429 14%, transparent);
+  border-color: color-mix(in srgb, #f0b429 40%, transparent);
+  color: #ffe2a8;
+}
+@media (max-width: 800px) {
+  .studio-ats-panel,
+  .studio-ats-cols {
+    grid-template-columns: 1fr;
+  }
 }
 .studio-results-actions .btn.small,
 .discover-results-actions .btn.small {

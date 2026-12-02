@@ -472,6 +472,96 @@ export function markdownFromStructured(doc: StructuredResume): string {
   }
   return parts.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
+
+const ATS_STOP = new Set(
+  "a an the and or of to for with in on at by from as is are was were be been being this that these those it its their our your you we they he she who whom which what when where why how will would can could should may might must about into over under than then also more most such other only own same so than too very just".split(
+    " ",
+  ),
+);
+
+/** Pull likely ATS keywords/phrases from a job description. */
+export function extractAtsKeywords(jdText: string, limit = 36): string[] {
+  const text = (jdText || "").replace(/\s+/g, " ").trim();
+  if (text.length < 20) return [];
+  const found: string[] = [];
+  const push = (raw: string) => {
+    const t = raw.replace(/^[^A-Za-z0-9+#.]+|[^A-Za-z0-9+#.]+$/g, "").trim();
+    if (t.length < 2 || t.length > 48) return;
+    if (ATS_STOP.has(t.toLowerCase())) return;
+    if (!found.some((x) => x.toLowerCase() === t.toLowerCase())) found.push(t);
+  };
+
+  for (const m of text.matchAll(
+    /\b(?:AWS|GCP|Azure|Kubernetes|Docker|Terraform|Python|TypeScript|JavaScript|Java|Go|Rust|Node\.?js|React|Next\.?js|NestJS|FastAPI|LangChain|LangGraph|OpenAI|Gemini|RAG|pgvector|PostgreSQL|MongoDB|Redis|Kafka|GraphQL|REST|CI\/CD|DevOps|MLOps|LLM|NLP|PyTorch|TensorFlow|Helm|Prometheus|Grafana|OAuth|JWT|RBAC)\b/gi,
+  ))
+    push(m[0]);
+
+  for (const m of text.matchAll(
+    /\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,3})\b/g,
+  )) {
+    if (
+      !/^(The|And|With|From|This|That|Your|Our|Job|Role|Team|Years|Experience)$/i.test(
+        m[1],
+      )
+    )
+      push(m[1]);
+  }
+
+  for (const m of text.matchAll(/[•\-]\s*([A-Za-z][A-Za-z0-9+.#\/ \-]{2,40})/g))
+    push(m[1].split(/[,:;]/)[0] || "");
+
+  const bag = text.toLowerCase();
+  for (const token of bag.split(/[^a-z0-9+#.]+/)) {
+    if (token.length >= 4 && token.length <= 24 && !ATS_STOP.has(token)) {
+      if (
+        /(?:js|sql|api|ops|cloud|data|ml|ai|agent|vector|embed)/.test(token)
+      )
+        push(token);
+    }
+  }
+  return found.slice(0, limit);
+}
+
+export interface AtsFitResult {
+  score: number;
+  matched: string[];
+  missing: string[];
+  keywords: string[];
+  method: "keyword";
+}
+
+/** Keyword ATS fit of resume plain text against a JD. */
+export function scoreAtsFit(
+  resumeText: string,
+  jdText: string,
+  extraKeywords: string[] = [],
+): AtsFitResult {
+  const keywords = Array.from(
+    new Map(
+      [...extractAtsKeywords(jdText), ...extraKeywords]
+        .map((k) => k.trim())
+        .filter(Boolean)
+        .map((k) => [k.toLowerCase(), k] as const),
+    ).values(),
+  ).slice(0, 40);
+  const hay = (resumeText || "").toLowerCase();
+  const matched: string[] = [];
+  const missing: string[] = [];
+  for (const k of keywords) {
+    if (hay.includes(k.toLowerCase())) matched.push(k);
+    else missing.push(k);
+  }
+  const score = keywords.length
+    ? Math.round((matched.length / keywords.length) * 100)
+    : 0;
+  return {
+    score,
+    matched: matched.slice(0, 24),
+    missing: missing.slice(0, 24),
+    keywords,
+    method: "keyword",
+  };
+}
 export interface Settings {
   dailyTarget: number;
   scanTime: string;

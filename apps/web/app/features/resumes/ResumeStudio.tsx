@@ -27,8 +27,16 @@ const LOADING_STEPS = [
   "Reading job description",
   "Matching your resume structure",
   "Enriching experience & skills",
+  "Scanning ATS keyword fit",
   "Preparing preview",
 ] as const;
+
+type AtsFit = {
+  score: number;
+  matched: string[];
+  missing: string[];
+  keywords: string[];
+};
 
 type SpeechRec = {
   continuous: boolean;
@@ -85,6 +93,7 @@ export function ResumeStudio({
   const [loadStep, setLoadStep] = useState(0);
   const [loadLabel, setLoadLabel] = useState("Preparing resume…");
   const [activeDraft, setActiveDraft] = useState<StudioDraft | null>(null);
+  const [atsFit, setAtsFit] = useState<AtsFit | null>(null);
   const recognitionRef = useRef<SpeechRec | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -230,11 +239,23 @@ export function ResumeStudio({
         notes,
       });
 
-      setLoadStep(LOADING_STEPS.length - 1);
-      setLoadLabel(LOADING_STEPS[LOADING_STEPS.length - 1]);
+      setLoadStep(3);
+      setLoadLabel(LOADING_STEPS[3]);
 
       if (!result?.draft) throw Error("Generation didn’t return a draft.");
       let draft = result.draft as StudioDraft;
+      if (result.atsFit && typeof result.atsFit.score === "number") {
+        setAtsFit({
+          score: Math.round(result.atsFit.score),
+          matched: result.atsFit.matched || [],
+          missing: result.atsFit.missing || [],
+          keywords: result.atsFit.keywords || [],
+        });
+      } else {
+        setAtsFit(null);
+      }
+      setLoadStep(LOADING_STEPS.length - 1);
+      setLoadLabel(LOADING_STEPS[LOADING_STEPS.length - 1]);
       try {
         const published = await act("studio.publish", { draftId: draft.id });
         if (published?.draft) draft = published.draft;
@@ -279,7 +300,37 @@ export function ResumeStudio({
   function resetToCompose() {
     setShowResults(false);
     setActiveDraft(null);
+    setAtsFit(null);
     setError("");
+  }
+
+  function previewHtml(md: string) {
+    return md
+      .split("\n")
+      .map((line) => {
+        const escaped = line
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;");
+        const withBold = escaped.replace(
+          /\*\*([^*]+)\*\*/g,
+          '<mark class="ats-kw">$1</mark>',
+        );
+        if (/^(\u2022|-|\*|·)\s+/.test(line.trim()))
+          return `<div class="studio-preview-bullet">${withBold.replace(
+            /^(\u2022|-|\*|·)\s+/,
+            "",
+          )}</div>`;
+        if (
+          /^(SUMMARY|PROFESSIONAL SUMMARY|SKILLS|TECHNICAL EXPERTISE|TECHNICAL SKILLS|EXPERIENCE|PROFESSIONAL EXPERIENCE|EDUCATION|PROJECTS|CERTIFICATIONS)$/i.test(
+            line.trim(),
+          )
+        )
+          return `<h3 class="studio-preview-h">${withBold}</h3>`;
+        if (!line.trim()) return `<div class="studio-preview-gap"></div>`;
+        return `<p class="studio-preview-p">${withBold || "&nbsp;"}</p>`;
+      })
+      .join("");
   }
 
   function toggleVoice() {
@@ -532,9 +583,53 @@ export function ResumeStudio({
             </div>
           </div>
 
+          {atsFit && (
+            <div className="studio-ats-panel">
+              <div className="studio-ats-score">
+                <strong>{atsFit.score}%</strong>
+                <span>ATS match vs JD</span>
+              </div>
+              <div className="studio-ats-cols">
+                <div>
+                  <h3>Matched keywords</h3>
+                  <div className="studio-ats-tags">
+                    {atsFit.matched.length ? (
+                      atsFit.matched.map((k) => (
+                        <span key={k} className="ok">
+                          {k}
+                        </span>
+                      ))
+                    ) : (
+                      <p>No strong keyword hits yet.</p>
+                    )}
+                  </div>
+                </div>
+                <div>
+                  <h3>Still missing</h3>
+                  <div className="studio-ats-tags">
+                    {atsFit.missing.length ? (
+                      atsFit.missing.map((k) => (
+                        <span key={k} className="gap">
+                          {k}
+                        </span>
+                      ))
+                    ) : (
+                      <p>Covered the extracted JD keywords.</p>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
           <div className="studio-results-preview">
             <div className="studio-preview-paper studio-results-paper">
-              <pre className="studio-preview-doc">{previewText}</pre>
+              <div
+                className="studio-preview-doc"
+                dangerouslySetInnerHTML={{
+                  __html: previewHtml(previewText),
+                }}
+              />
             </div>
           </div>
         </section>
