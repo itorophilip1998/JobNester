@@ -1,6 +1,6 @@
 from fastapi import HTTPException
 
-from app.config import gemini_configured
+from app.config import llm_configured
 from app.services.gemini import gemini_json
 
 ALLOWED_TOP = {
@@ -63,8 +63,15 @@ def rule_chat(cv: dict, message: str) -> dict:
     return {"reply": reply, "patch": _sanitize_patch(patch, cv), "method": "rule"}
 
 
-async def cv_chat(cv: dict, message: str, use_ai: bool = True) -> dict:
-    if not use_ai or not gemini_configured():
+async def cv_chat(
+    cv: dict,
+    message: str,
+    use_ai: bool = True,
+    api_key: str | None = None,
+    model: str | None = None,
+    provider: str | None = None,
+) -> dict:
+    if not use_ai or not llm_configured(provider, api_key, model):
         return rule_chat(cv, message)
     try:
         result = await gemini_json(
@@ -76,6 +83,9 @@ async def cv_chat(cv: dict, message: str, use_ai: bool = True) -> dict:
                 "Prefer filling empty fields. Keep reply short and actionable."
             ),
             {"cv": cv, "message": message[:4000]},
+            api_key=api_key,
+            model=model,
+            provider=provider,
         )
         patch = result.get("patch") if isinstance(result.get("patch"), dict) else {}
         reply = str(result.get("reply") or "Applied available updates.").strip()[:2000]

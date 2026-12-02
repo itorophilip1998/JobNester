@@ -2,7 +2,7 @@ import re
 
 from fastapi import HTTPException
 
-from app.config import gemini_configured
+from app.config import llm_configured
 from app.schemas import PortfolioImportRequest
 from app.services.gemini import gemini_json
 
@@ -156,7 +156,7 @@ def portfolio_from_text(text: str):
 
 async def portfolio_from_cv(data: PortfolioImportRequest):
     base = portfolio_from_text(data.text)
-    if not data.useAi or not gemini_configured():
+    if not data.useAi or not llm_configured(data.provider, data.apiKey, data.model):
         return base
     try:
         result = await gemini_json(
@@ -170,6 +170,9 @@ async def portfolio_from_cv(data: PortfolioImportRequest):
                 "Never invent employers, schools, dates, or achievements that are not present in the text."
             ),
             {"cvText": data.text[:40000]},
+            api_key=data.apiKey,
+            model=data.model,
+            provider=data.provider,
         )
         for key in ("name", "headline", "email", "github", "bio"):
             if isinstance(result.get(key), str) and result[key].strip():

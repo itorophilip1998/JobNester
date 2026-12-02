@@ -32,6 +32,7 @@ import {
   ExternalLink,
   SlidersHorizontal,
   Sparkles,
+  Wand2,
   ScanLine,
   RefreshCw,
   Download,
@@ -69,6 +70,11 @@ import {
   type Profile,
   type Portfolio,
   type CareerMode,
+  AI_PROVIDERS,
+  modelsForProvider,
+  defaultModelForProvider,
+  isAiProvider,
+  type AiProvider,
   emptyState,
   matchAll,
   composeResume,
@@ -79,19 +85,21 @@ import {
 import { demoState } from "../demo";
 import { demoAction } from "./demoActions";
 import { ApplicationForm } from "../features/applications/ApplicationForm";
+import { ResumeStudio } from "../features/resumes/ResumeStudio";
 const API = process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "";
 const DEMO = !API;
 const storageKey = "jobnester-demo-v1";
 const pageRoutes: Record<string, string> = {
   "Discover Jobs": "/jobs",
   Applications: "/applications",
+  "Resume Studio": "/studio",
   Settings: "/settings",
   Portfolio: "/portfolio/edit",
 };
 const navItems: [string, LucideIcon][] = [
   ["Discover Jobs", Compass],
+  ["Resume Studio", Wand2],
   ["Portfolio", Globe],
-  ["Recruiter", Users],
   ["Inbox", Mail],
   ["Applications", BriefcaseBusiness],
   ["Settings", Settings],
@@ -310,9 +318,19 @@ export default function Workspace({
     if (DEMO) {
       try {
         const saved = localStorage.getItem(storageKey);
-        setS(saved ? JSON.parse(saved) : demoState());
+        const next = saved ? JSON.parse(saved) : demoState();
+        next.resumeLibrary = next.resumeLibrary || [];
+        next.studioDrafts = next.studioDrafts || [];
+        next.aiConfigured =
+          localStorage.getItem("jobnester-demo-ai-configured") === "1";
+        setS(next);
       } catch {
-        setS(demoState());
+        const next = demoState();
+        next.resumeLibrary = next.resumeLibrary || [];
+        next.studioDrafts = next.studioDrafts || [];
+        next.aiConfigured =
+          localStorage.getItem("jobnester-demo-ai-configured") === "1";
+        setS(next);
       }
       setLoaded(true);
       return;
@@ -376,13 +394,45 @@ export default function Workspace({
         localStorage.setItem(storageKey, JSON.stringify(next));
         setS(next);
         if (success) notify(success);
+        if (action === "discovery.crawl") {
+          const { rankDiscoverJobs } = await import("@jobnester/core");
+          const applied = new Set(
+            next.applications.filter((a) => a.appliedAt).map((a) => a.jobId),
+          );
+          const ranked = rankDiscoverJobs(next.jobs, {
+            modeId: data.modeId || next.modes[0]?.id || "fullstack",
+            workplace: data.workplace || "remote",
+            title: data.title || "Fullstack Engineer",
+            postedWithin: data.postedWithin || "any",
+            appliedJobIds: applied,
+            limit: 20,
+          });
+          return {
+            ok: true,
+            title: data.title || "Fullstack Engineer",
+            workplace: data.workplace || "remote",
+            crawled: next.jobs.length,
+            cleaned: ranked.length,
+            jobs: ranked.map((j) => ({
+              ...j,
+              crawlKey: `${j.source}:${j.sourceId}`,
+              alreadySaved: next.applications.some((a) => a.jobId === j.id),
+            })),
+            sourceErrors: [],
+          };
+        }
+        if (action === "discovery.keep") {
+          // demoAction already applied state mutations via discovery.keep handler
+          return { ok: true, savedIds: (data.jobs || []).map(() => crypto.randomUUID()), skipped: [] };
+        }
         if (action === "discovery.search") {
           return {
             ok: true,
             pending: true,
             taskId: "demo-scan",
-            title: data.title || "Full Stack Engineer",
+            title: data.title || "Fullstack Engineer",
             workplace: data.workplace || "remote",
+            postedWithin: data.postedWithin || "7d",
             jobIds: [],
           };
         }
@@ -394,12 +444,23 @@ export default function Workspace({
           const ranked = rankDiscoverJobs(next.jobs, {
             modeId: data.modeId || next.modes[0]?.id || "fullstack",
             workplace: data.workplace || "remote",
-            title: data.title || "Full Stack Engineer",
+            title: data.title || "Fullstack Engineer",
+            postedWithin: data.postedWithin || "7d",
             appliedJobIds: applied,
             limit: 10,
           });
-          return { ok: true, jobIds: ranked.map((j) => j.id) };
+          return {
+            ok: true,
+            jobIds: ranked.map((j) => j.id),
+            postedWithin: data.postedWithin || "7d",
+          };
         }
+        if (action === "resumeLibrary.create")
+          return { ok: true, item: (next as any).__lastLibraryItem };
+        if (action === "studio.jd.scrape")
+          return { ok: true, ...(next as any).__lastScrape };
+        if (action === "studio.enrich" || action === "studio.publish")
+          return { ok: true, draft: (next as any).__lastStudioDraft };
         return { ok: true };
       }
       const r = await apiFetch(`${API}/api/actions/${action}`, {
@@ -599,7 +660,7 @@ export default function Workspace({
     return (
       <div className="loading">
         <div className="brand-mark">
-          <Layers />
+          <img src="/logo.png" alt="JobNester" width={32} height={32} />
         </div>
         <span>Preparing your workspace…</span>
       </div>
@@ -610,7 +671,7 @@ export default function Workspace({
         <div className="auth-box">
           <div className="brand">
             <span className="brand-mark">
-              <Layers size={23} />
+              <img src="/logo.png" alt="" width={32} height={32} />
             </span>
             JobNester<span className="ai-tag">AI</span>
           </div>
@@ -648,7 +709,7 @@ export default function Workspace({
           }}
         >
           <span className="brand-mark">
-            <Layers size={22} />
+            <img src="/logo.png" alt="" width={32} height={32} />
           </span>
           JobNester<span className="ai-tag">AI</span>
         </a>
@@ -734,44 +795,50 @@ export default function Workspace({
             </button>
           </div>
         </header>
-        <main className="content">
-          <div className="demo-banner">
-            <span>
+        <main
+          className={
+            page === "Resume Studio" ? "content content-chat" : "content"
+          }
+        >
+          {page !== "Resume Studio" && (
+            <div className="demo-banner">
+              <span>
+                {DEMO ? (
+                  <>
+                    <Monitor size={13} />
+                    <b>Interactive demo</b>
+                    <span className="banner-extra">
+                      Illustrative jobs and experience · changes stay in this
+                      browser
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <ShieldCheck size={13} />
+                    <b>Live workspace</b>
+                    <span className="banner-extra">
+                      Your private career workspace
+                    </span>
+                  </>
+                )}
+              </span>
               {DEMO ? (
-                <>
-                  <Monitor size={13} />
-                  <b>Interactive demo</b>
-                  <span className="banner-extra">
-                    Illustrative jobs and experience · changes stay in this
-                    browser
-                  </span>
-                </>
+                <button
+                  onClick={() => {
+                    setS(demoState());
+                    localStorage.removeItem("jobnester-published-demo");
+                    notify("Demo workspace reset");
+                  }}
+                >
+                  Reset demo <RefreshCw size={11} />
+                </button>
               ) : (
-                <>
-                  <ShieldCheck size={13} />
-                  <b>Live workspace</b>
-                  <span className="banner-extra">
-                    Your private career workspace
-                  </span>
-                </>
+                <button onClick={() => setModal("profile")}>
+                  Edit profile <ArrowUpRight size={12} />
+                </button>
               )}
-            </span>
-            {DEMO ? (
-              <button
-                onClick={() => {
-                  setS(demoState());
-                  localStorage.removeItem("jobnester-published-demo");
-                  notify("Demo workspace reset");
-                }}
-              >
-                Reset demo <RefreshCw size={11} />
-              </button>
-            ) : (
-              <button onClick={() => setModal("profile")}>
-                Edit profile <ArrowUpRight size={12} />
-              </button>
-            )}
-          </div>
+            </div>
+          )}
           {page === "Discover Jobs" && (
             <DiscoverJobs
               s={s}
@@ -784,6 +851,15 @@ export default function Workspace({
                 setSelected(j);
                 setModal("job");
               }}
+            />
+          )}
+          {page === "Resume Studio" && (
+            <ResumeStudio
+              s={s}
+              busy={busy}
+              notify={notify}
+              act={act}
+              onReload={load}
             />
           )}
           {page === "Applications" && (
@@ -1055,87 +1131,6 @@ export default function Workspace({
                       description="Sync Gmail to import recent recruiting conversations."
                     />
                   )}
-                </section>
-              )}
-            </>
-          )}
-          {page === "Recruiter" && (
-            <>
-              <PageTitle
-                eyebrow="GOOD RELATIONSHIPS OPEN DOORS"
-                title="People behind the possibilities."
-                description="Keep contacts, context, and follow-ups together."
-                action={
-                  <Button
-                    onClick={() => {
-                      setSelectedRecruiter(null);
-                      setModal("recruiter");
-                    }}
-                  >
-                    <Plus size={15} />
-                    Add contact
-                  </Button>
-                }
-              />
-              {s.recruiters.length ? (
-                <div className="contact-grid">
-                  {s.recruiters.map((r) => (
-                    <article className="panel contact-card" key={r.id}>
-                      <div className="contact-top">
-                        <span className="avatar">{initials(r.name)}</span>
-                        <button
-                          className="icon-btn"
-                          aria-label={`Delete ${r.name}`}
-                          onClick={() =>
-                            act(
-                              "recruiter.delete",
-                              { id: r.id },
-                              "Contact removed",
-                            )
-                          }
-                        >
-                          <Trash2 size={15} />
-                        </button>
-                      </div>
-                      <h3>{r.name}</h3>
-                      <p>{r.company}</p>
-                      <a href={`mailto:${r.email}`}>{r.email}</a>
-                      <p className="contact-notes">
-                        {r.notes || "No notes yet"}
-                      </p>
-                      {r.followUp && (
-                        <Badge tone="amber">Follow up: {r.followUp}</Badge>
-                      )}
-                      <button
-                        className="text-button purple-text recruiter-edit"
-                        onClick={() => {
-                          setSelectedRecruiter(r);
-                          setModal("recruiter");
-                        }}
-                      >
-                        Edit contact <ArrowUpRight size={12} />
-                      </button>
-                    </article>
-                  ))}
-                </div>
-              ) : (
-                <section className="panel">
-                  <Empty
-                    icon={Users}
-                    title="Every connection starts somewhere."
-                    description="Add recruiters, hiring managers, and people you want to follow up with."
-                    action={
-                      <Button
-                        onClick={() => {
-                          setSelectedRecruiter(null);
-                          setModal("recruiter");
-                        }}
-                      >
-                        <Plus size={15} />
-                        Add your first contact
-                      </Button>
-                    }
-                  />
                 </section>
               )}
             </>
@@ -2144,18 +2139,160 @@ function SettingsPanel({
   onProfile,
 }: {
   s: AppState;
-  act: (a: string, d?: any, message?: string) => Promise<boolean>;
+  act: (a: string, d?: any, message?: string) => Promise<any>;
   busy: boolean;
   notify: (s: string) => void;
   onProfile: () => void;
 }) {
   const [settings, setSettings] = useState(s.settings);
+  const [apiKey, setApiKey] = useState("");
+  const [aiConfigured, setAiConfigured] = useState(!!s.aiConfigured);
   const [modeId, setModeId] = useState(s.modes[0]?.id || "fullstack");
   const m = s.modes.find((x) => x.id === modeId);
   const [editingMode, setEditingMode] = useState<CareerMode | null>(null);
+  useEffect(() => {
+    setSettings(s.settings);
+    setAiConfigured(!!s.aiConfigured);
+  }, [s.settings, s.aiConfigured]);
+  const aiProvider: AiProvider = isAiProvider(String(settings.aiProvider))
+    ? (settings.aiProvider as AiProvider)
+    : "gemini";
+  const aiModel =
+    settings.aiModel ||
+    settings.geminiModel ||
+    defaultModelForProvider(aiProvider);
   return (
     <div className="settings-grid">
       <div>
+        <section className="panel settings-section">
+          <div className="panel-header">
+            <div>
+              <h2>AI engine</h2>
+              <p>
+                Pick a provider, then a model, then paste your API key. Keys are
+                encrypted server-side and never returned to the browser.
+              </p>
+            </div>
+            <Sparkles size={19} />
+          </div>
+          <form
+            className="form-stack"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const model =
+                settings.aiModel || defaultModelForProvider(aiProvider);
+              await act(
+                "settings.save",
+                {
+                  ...settings,
+                  aiProvider,
+                  aiModel: model,
+                  ...(aiProvider === "gemini" ? { geminiModel: model } : {}),
+                },
+                "AI provider saved",
+              );
+              if (apiKey.trim()) {
+                const ok = await act(
+                  "ai.credentials.save",
+                  { apiKey: apiKey.trim(), provider: aiProvider, model },
+                  "API key saved",
+                );
+                if (ok) {
+                  setApiKey("");
+                  setAiConfigured(true);
+                }
+              }
+            }}
+          >
+            <div className="form-grid">
+              <Field label="Provider">
+                <select
+                  value={aiProvider}
+                  onChange={(e) => {
+                    const provider = e.target.value as AiProvider;
+                    setSettings({
+                      ...settings,
+                      aiProvider: provider,
+                      aiModel: defaultModelForProvider(provider),
+                    });
+                  }}
+                >
+                  {AI_PROVIDERS.map((provider) => (
+                    <option key={provider} value={provider}>
+                      {provider === "gemini"
+                        ? "Google Gemini"
+                        : provider === "openai"
+                          ? "OpenAI"
+                          : "Anthropic"}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <Field label="Model">
+                <select
+                  value={aiModel}
+                  onChange={(e) =>
+                    setSettings({ ...settings, aiModel: e.target.value })
+                  }
+                >
+                  {modelsForProvider(aiProvider).map((model) => (
+                    <option key={model} value={model}>
+                      {model}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            </div>
+            <Field
+              label="API key"
+              hint={
+                aiConfigured
+                  ? "A key is already configured. Leave blank to keep it, or paste a new key to replace it."
+                  : "Paste the provider API key. Env keys remain a fallback when empty."
+              }
+            >
+              <input
+                type="password"
+                autoComplete="off"
+                placeholder={aiConfigured ? "••••••••••••••••" : "sk-… / AIza…"}
+                value={apiKey}
+                onChange={(e) => setApiKey(e.target.value)}
+              />
+            </Field>
+            <div className="form-actions-row">
+              <Button type="submit" small disabled={busy}>
+                Save AI settings
+              </Button>
+              {aiConfigured && (
+                <Button
+                  type="button"
+                  secondary
+                  small
+                  disabled={busy}
+                  onClick={async () => {
+                    const ok = await act(
+                      "ai.credentials.clear",
+                      {},
+                      "API key cleared",
+                    );
+                    if (ok) {
+                      setApiKey("");
+                      setAiConfigured(false);
+                    }
+                  }}
+                >
+                  Clear key
+                </Button>
+              )}
+            </div>
+            <p className="settings-ai-status">
+              Status:{" "}
+              <strong>
+                {aiConfigured ? "Configured" : "Using env fallback / off"}
+              </strong>
+            </p>
+          </form>
+        </section>
         <section className="panel settings-section">
           <div className="panel-header">
             <div>

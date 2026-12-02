@@ -1,22 +1,21 @@
 "use client";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ExternalLink,
   FileText,
-  MapPin,
   ScanLine,
   Upload,
-  Bookmark,
-  EyeOff,
-  Send,
+  Search,
+  Check,
+  Mail,
 } from "lucide-react";
 import {
-  jobWorkplace,
+  DISCOVER_TITLE_PRESETS,
   masterCvText,
   portfolioDefaults,
-  rankDiscoverJobs,
   type AppState,
   type Job,
+  type PostedWithin,
   type WorkplaceType,
 } from "@jobnester/core";
 import { Badge, Button } from "../../ui/primitives";
@@ -25,52 +24,27 @@ import { apiFetch } from "../../api-client";
 const API = process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "";
 const DEMO = !API;
 
-type ChatMsg = {
-  id: string;
-  role: "assistant" | "user" | "system";
-  text: string;
-};
-
-const QUICK_OPTIONS: {
-  label: string;
-  title?: string;
-  workplace?: WorkplaceType;
-  prompt?: string;
-}[] = [
-  {
-    label: "Remote Full Stack",
-    title: "Full Stack Engineer",
-    workplace: "remote",
-    prompt: "Remote full stack React + Node",
-  },
-  {
-    label: "Hybrid senior",
-    title: "Senior Full Stack Engineer",
-    workplace: "hybrid",
-    prompt: "Senior IC, hybrid, strong TypeScript",
-  },
-  {
-    label: "Onsite backend",
-    title: "Backend Engineer",
-    workplace: "onsite",
-    prompt: "Backend APIs, PostgreSQL, onsite",
-  },
-  {
-    label: "React + Node",
-    prompt: "Must have React and Node.js",
-  },
-  {
-    label: "$140k+",
-    prompt: "Target compensation $140k+ USD",
-  },
-  {
-    label: "Async culture",
-    prompt: "Prefer async remote-friendly teams",
-  },
+const POSTED_OPTIONS: { value: PostedWithin; label: string }[] = [
+  { value: "any", label: "Any time" },
+  { value: "24h", label: "Past 24 hours" },
+  { value: "3d", label: "Past 3 days" },
+  { value: "7d", label: "Past week" },
+  { value: "30d", label: "Past month" },
 ];
 
-function uid() {
-  return crypto.randomUUID();
+const LOADING_STEPS = [
+  "Reading search intent",
+  "Crawling job boards",
+  "Cleaning listings",
+  "Preparing preview",
+] as const;
+
+type CrawlJob = Job & { crawlKey?: string; alreadySaved?: boolean };
+
+function resolveTitlePreset(title: string) {
+  return (DISCOVER_TITLE_PRESETS as readonly string[]).includes(title)
+    ? title
+    : DISCOVER_TITLE_PRESETS[0];
 }
 
 export function DiscoverJobs({
@@ -91,25 +65,28 @@ export function DiscoverJobs({
   onReload?: () => Promise<void>;
 }) {
   const settings = s.settings;
-  const [title, setTitle] = useState(
-    settings.discoveryTitle || "Full Stack Engineer",
-  );
+  const initialTitle = settings.discoveryTitle || "Fullstack Engineer";
+  const [title, setTitle] = useState(() => resolveTitlePreset(initialTitle));
   const [workplace, setWorkplace] = useState<WorkplaceType>(
     settings.discoveryWorkplace || "remote",
+  );
+  const [postedWithin, setPostedWithin] = useState<PostedWithin>(
+    settings.discoveryPostedWithin || "7d",
   );
   const [prompt, setPrompt] = useState(settings.discoveryPrompt || "");
   const [uploading, setUploading] = useState(false);
   const [scanning, setScanning] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [loadStep, setLoadStep] = useState(0);
+  const [loadLabel, setLoadLabel] = useState("Preparing search…");
   const [showResults, setShowResults] = useState(false);
-  const [resultIds, setResultIds] = useState<string[]>([]);
-  const [messages, setMessages] = useState<ChatMsg[]>([
-    {
-      id: uid(),
-      role: "assistant",
-      text: "Upload your resume, pick a role, then hit Scan. I’ll return your top 10 closest jobs when the scan finishes.",
-    },
-  ]);
-  const threadRef = useRef<HTMLDivElement>(null);
+  const [crawlJobs, setCrawlJobs] = useState<CrawlJob[]>([]);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [crawlStats, setCrawlStats] = useState<{
+    crawled: number;
+    cleaned: number;
+  } | null>(null);
+  const [error, setError] = useState("");
 
   const masterResume =
     settings.masterResume ||
@@ -124,71 +101,17 @@ export function DiscoverJobs({
     !!masterResume?.url ||
     masterCvText(portfolioDefaults(s.portfolio)).trim().length >= 40;
 
-  const appliedIds = useMemo(
-    () =>
-      new Set(s.applications.filter((a) => a.appliedAt).map((a) => a.jobId)),
-    [s.applications],
-  );
-
-  const ranked = useMemo(() => {
-    if (!showResults) return [];
-    const fromIds = resultIds
-      .map((id) => s.jobs.find((j) => j.id === id))
-      .filter((j): j is Job => !!j && !appliedIds.has(j.id));
-    if (fromIds.length) return fromIds.slice(0, 10);
-    return rankDiscoverJobs(s.jobs, {
-      modeId,
-      workplace,
-      title,
-      appliedJobIds: appliedIds,
-      limit: 10,
-    });
-  }, [
-    showResults,
-    resultIds,
-    s.jobs,
-    modeId,
-    workplace,
-    title,
-    appliedIds,
-  ]);
-
   useEffect(() => {
-    threadRef.current?.scrollTo({
-      top: threadRef.current.scrollHeight,
-      behavior: "smooth",
-    });
-  }, [messages, scanning, showResults, ranked.length]);
-
-  function push(role: ChatMsg["role"], text: string) {
-    setMessages((m) => [...m, { id: uid(), role, text }]);
-  }
-
-  async function pollTask(taskId: string) {
-    const started = Date.now();
-    while (Date.now() - started < 120000) {
-      if (DEMO) {
-        await new Promise((r) => setTimeout(r, 800));
-        return "completed";
-      }
-      const r = await apiFetch(`${API}/api/tasks/${taskId}`, {
-        credentials: "include",
-      });
-      if (!r.ok) throw Error("Could not check scan progress.");
-      const task = await r.json();
-      if (task.status === "completed") return "completed";
-      if (task.status === "failed")
-        throw Error(task.message || "Scan failed. Try again.");
-      await new Promise((r) => setTimeout(r, 1500));
-      if (onReload) await onReload();
-    }
-    throw Error("Scan is taking too long. Check sources and try again.");
-  }
+    if (!scanning) return;
+    const id = window.setInterval(() => {
+      setLoadStep((step) => Math.min(step + 1, LOADING_STEPS.length - 1));
+    }, 1400);
+    return () => window.clearInterval(id);
+  }, [scanning]);
 
   async function uploadResume(file: File) {
     setUploading(true);
-    push("user", `Uploaded resume: ${file.name}`);
-    push("assistant", "Saving this as your Master Resume…");
+    setError("");
     try {
       if (DEMO) {
         if (!/\.txt$/i.test(file.name))
@@ -201,7 +124,7 @@ export function DiscoverJobs({
         const portfolio = portfolioDefaults({
           ...s.portfolio,
           name: lines[0] || s.portfolio.name || "Your name",
-          headline: lines[1] || s.portfolio.headline || "Full Stack Engineer",
+          headline: lines[1] || s.portfolio.headline || "Fullstack Engineer",
           bio: text.slice(0, 2000),
           resume: { url: "demo://resume", name: file.name },
         });
@@ -210,6 +133,7 @@ export function DiscoverJobs({
           title,
           workplace,
           prompt,
+          postedWithin,
           masterResume: {
             url: "demo://resume",
             name: file.name,
@@ -240,6 +164,7 @@ export function DiscoverJobs({
           title,
           workplace,
           prompt,
+          postedWithin,
           masterResume: {
             url: portfolio.resume?.url || "",
             name: portfolio.resume?.name || file.name,
@@ -247,103 +172,157 @@ export function DiscoverJobs({
           },
         });
       }
-      push(
-        "assistant",
-        "Resume saved to your profile. Pick options below or type what you want, then hit Scan.",
-      );
       notify("Master Resume saved");
     } catch (e) {
-      push("assistant", (e as Error).message);
+      setError((e as Error).message);
+      notify((e as Error).message);
     } finally {
       setUploading(false);
     }
   }
 
-  function applyOption(opt: (typeof QUICK_OPTIONS)[number]) {
-    if (opt.title) setTitle(opt.title);
-    if (opt.workplace) setWorkplace(opt.workplace);
-    if (opt.prompt)
-      setPrompt((p) => (p.trim() ? `${p.trim()}\n${opt.prompt}` : opt.prompt!));
-    push("user", opt.label);
-    push(
-      "assistant",
-      `Got it — ${opt.title || title} · ${(opt.workplace || workplace).replace(/^./, (c) => c.toUpperCase())}. Add more detail or hit Scan.`,
-    );
-  }
-
   async function scan() {
-    if (!hasResume) {
-      push("assistant", "Upload your Master Resume before scanning.");
-      return;
-    }
+    setError("");
     setScanning(true);
     setShowResults(false);
-    setResultIds([]);
-    const summary = `${title} · ${workplace} · ${prompt.trim() || "no extra notes"}`;
-    push("user", summary);
-    push("assistant", "Scanning job boards for your closest matches…");
+    setCrawlJobs([]);
+    setSelected(new Set());
+    setCrawlStats(null);
+    setLoadStep(0);
+    setLoadLabel("Reading your search intent…");
     try {
-      const started = await act("discovery.search", {
+      setLoadStep(1);
+      setLoadLabel("Crawling Greenhouse, Lever, and Ashby boards…");
+      const crawled = await act("discovery.crawl", {
         title,
         workplace,
         prompt,
+        postedWithin,
         modeId,
       });
-      if (!started) throw Error("Could not start scan.");
-      const nextTitle = started.title || title;
-      const nextWorkplace = (started.workplace || workplace) as WorkplaceType;
-      setTitle(nextTitle);
+      if (!crawled) throw Error("Could not crawl job boards.");
+      setLoadStep(2);
+      setLoadLabel("Cleaning and deduping listings…");
+      await new Promise((r) => setTimeout(r, DEMO ? 500 : 200));
+      const nextTitle = crawled.title || title;
+      const nextWorkplace = (crawled.workplace || workplace) as WorkplaceType;
+      setTitle(resolveTitlePreset(nextTitle));
       setWorkplace(nextWorkplace);
-
-      if (started.taskId || started.pending) {
-        if (started.taskId) await pollTask(started.taskId);
-        else if (DEMO) await new Promise((r) => setTimeout(r, 900));
-        push("assistant", "Scan finished. Ranking your top 10…");
-      } else {
-        push(
-          "assistant",
-          "No board scan needed right now. Ranking roles already in your workspace…",
-        );
-        if (DEMO) await new Promise((r) => setTimeout(r, 600));
-      }
-
-      if (onReload) await onReload();
-      const rankedBody = await act("discovery.rank", {
-        title: nextTitle,
-        workplace: nextWorkplace,
-        modeId,
+      setLoadStep(3);
+      setLoadLabel("Preparing your preview list…");
+      const jobs: CrawlJob[] = Array.isArray(crawled.jobs) ? crawled.jobs : [];
+      setCrawlJobs(jobs);
+      setCrawlStats({
+        crawled: Number(crawled.crawled || jobs.length),
+        cleaned: Number(crawled.cleaned || jobs.length),
       });
-      if (!rankedBody) throw Error("Could not rank matches.");
-      const ids: string[] = Array.isArray(rankedBody.jobIds)
-        ? rankedBody.jobIds
-        : [];
-      setResultIds(ids);
-      setShowResults(true);
-      push(
-        "assistant",
-        ids.length
-          ? `Here are your top ${ids.length} closest jobs. Apply opens the listing and hides it from Discover.`
-          : "Scan finished, but I couldn’t find close matches yet. Add employer sources in Settings or broaden your prompt.",
+      setSelected(
+        new Set(
+          jobs
+            .filter((j) => !j.alreadySaved)
+            .slice(0, 10)
+            .map((j) => j.crawlKey || j.url),
+        ),
       );
-      notify(ids.length ? `Found ${ids.length} matches` : "No matches yet");
+      setShowResults(true);
+      if (jobs.length) {
+        setError("");
+        notify(`Crawled ${jobs.length} cleaned roles — select to save`);
+      } else {
+        const errors = Array.isArray(crawled.sourceErrors)
+          ? crawled.sourceErrors
+              .map((e: { company: string; message: string }) => e.company)
+              .join(", ")
+          : "";
+        setError(
+          errors
+            ? `No cleaned matches from live boards (${errors} failed). Try another title or Posted = Any time.`
+            : "No cleaned matches from live boards for this title/workplace/date window.",
+        );
+        notify("No crawl matches");
+      }
+      if (onReload) await onReload();
     } catch (e) {
-      push("assistant", (e as Error).message);
+      setError((e as Error).message);
       setShowResults(false);
+      notify((e as Error).message);
     } finally {
       setScanning(false);
+      setLoadStep(0);
     }
   }
 
-  async function apply(job: Job) {
-    window.open(job.url, "_blank", "noopener,noreferrer");
-    const ok = await act(
-      "job.apply",
-      { id: job.id },
-      "Marked applied — removed from Discover",
+  function toggleSelect(key: string) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
+  function toggleSelectAll() {
+    const keys = crawlJobs
+      .filter((j) => !j.alreadySaved)
+      .map((j) => j.crawlKey || j.url);
+    setSelected((prev) =>
+      prev.size === keys.length ? new Set() : new Set(keys),
     );
-    if (ok) {
-      setResultIds((ids) => ids.filter((id) => id !== job.id));
-      push("assistant", `Marked applied at ${job.company}. It’s off Discover now.`);
+  }
+
+  async function saveSelected() {
+    const picks = crawlJobs.filter((j) =>
+      selected.has(j.crawlKey || j.url),
+    );
+    if (!picks.length) {
+      setError("Select at least one job to save.");
+      return;
+    }
+    setSaving(true);
+    setError("");
+    try {
+      const body = await act(
+        "discovery.keep",
+        {
+          jobs: picks.map((j) => ({
+            company: j.company,
+            title: j.title,
+            location: j.location,
+            url: j.url,
+            description: j.description,
+            remote: j.remote,
+            workplaceType: j.workplaceType,
+            countries: j.countries,
+            worldwide: j.worldwide,
+            salary: j.salary,
+            salaryMin: j.salaryMin,
+            employment: j.employment,
+            technologies: j.technologies,
+            contactEmail: j.contactEmail || "",
+            source: j.source,
+            sourceId: j.sourceId,
+            postedAt: j.postedAt,
+          })),
+        },
+        `Saved ${picks.length} jobs to Applications`,
+      );
+      if (!body) throw Error("Could not save selected jobs.");
+      const saved = Array.isArray(body.savedIds) ? body.savedIds.length : picks.length;
+      setCrawlJobs((jobs) =>
+        jobs.map((j) =>
+          selected.has(j.crawlKey || j.url)
+            ? { ...j, alreadySaved: true }
+            : j,
+        ),
+      );
+      setSelected(new Set());
+      notify(`Saved ${saved} jobs — open Applications to review`);
+      if (onReload) await onReload();
+    } catch (e) {
+      setError((e as Error).message);
+      notify((e as Error).message);
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -352,253 +331,307 @@ export function DiscoverJobs({
     return m?.cvFit?.score ?? m?.score ?? 0;
   }
 
-  function reasonOf(job: Job) {
-    return job.matches[modeId]?.cvFit?.reasons?.[0] || "";
-  }
+  const locked = scanning || uploading || busy || saving;
+  const hasMatches = showResults && !scanning && crawlJobs.length > 0;
 
   return (
-    <div className="discover-jobs discover-chat">
-      <div className="page-title">
-        <div className="eyebrow">
-          <span className="status-dot" />
-          DISCOVER JOBS
-        </div>
-        <h1>
-          Chat your search. Scan for the closest fits.
-          <span className="heading-dot">.</span>
-        </h1>
-      </div>
-
-      <section className="panel discover-chat-shell">
-        <div className="discover-resume-bar">
-          {hasResume ? (
-            <div className="discover-resume-selected">
-              <FileText size={16} />
-              <div>
-                <strong>{masterResume?.name || "Master Resume"}</strong>
-                <p>On your profile · used for every scan</p>
-              </div>
-              <label className="btn secondary small">
-                <Upload size={13} />
-                Replace
-                <input
-                  type="file"
-                  accept=".pdf,.docx,.txt"
-                  hidden
-                  disabled={uploading || scanning}
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file) void uploadResume(file);
-                  }}
-                />
-              </label>
-            </div>
-          ) : (
-            <label className="upload-zone">
-              <Upload size={22} />
-              <div>
-                <strong>Upload Master Resume to start</strong>
-                <p>Required · PDF, DOCX, or TXT</p>
-              </div>
-              <input
-                type="file"
-                accept=".pdf,.docx,.txt"
-                aria-label="Upload Master Resume"
-                disabled={uploading}
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) void uploadResume(file);
+    <div className="discover-jobs discover-fill">
+      {scanning && (
+        <div className="discover-loading" role="status" aria-live="polite">
+          <div className="discover-loading-card">
+            <img src="/logo.png" alt="" width={48} height={48} />
+            <h2>{loadLabel}</h2>
+            <p>This can take a moment while boards and ranking finish.</p>
+            <div className="discover-loading-bar" aria-hidden>
+              <span
+                style={{
+                  width: `${((loadStep + 1) / LOADING_STEPS.length) * 100}%`,
                 }}
               />
-            </label>
-          )}
-        </div>
-
-        <div className="discover-chat-thread" ref={threadRef}>
-          {messages.map((m) => (
-            <div key={m.id} className={`discover-bubble ${m.role}`}>
-              <p>{m.text}</p>
             </div>
-          ))}
-          {scanning && (
-            <div className="discover-bubble assistant scanning">
-              <span className="discover-scan-dot" />
-              <span className="discover-scan-dot" />
-              <span className="discover-scan-dot" />
-              <p>Scanning… results appear when this finishes.</p>
-            </div>
-          )}
-        </div>
-
-        <div className="discover-quick-options" aria-label="Quick options">
-          {QUICK_OPTIONS.map((opt) => (
-            <button
-              key={opt.label}
-              type="button"
-              className="discover-chip"
-              disabled={scanning || uploading}
-              onClick={() => applyOption(opt)}
-            >
-              {opt.label}
-            </button>
-          ))}
-        </div>
-
-        <div className="discover-chat-controls">
-          <div className="discover-pref-row">
-            <input
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="Full Stack Engineer"
-              aria-label="Job title"
-              disabled={scanning}
-            />
-            <div className="workplace-toggle" role="group" aria-label="Job type">
-              {(["remote", "hybrid", "onsite"] as const).map((w) => (
-                <button
-                  key={w}
-                  type="button"
-                  className={workplace === w ? "active" : ""}
-                  disabled={scanning}
-                  onClick={() => setWorkplace(w)}
+            <ol className="discover-loading-steps">
+              {LOADING_STEPS.map((step, i) => (
+                <li
+                  key={step}
+                  className={
+                    i < loadStep
+                      ? "done"
+                      : i === loadStep
+                        ? "active"
+                        : undefined
+                  }
                 >
-                  {w === "remote"
-                    ? "Remote"
-                    : w === "hybrid"
-                      ? "Hybrid"
-                      : "Onsite"}
-                </button>
+                  {i < loadStep ? <Check size={14} /> : <span>{i + 1}</span>}
+                  {step}
+                </li>
               ))}
-            </div>
+            </ol>
           </div>
-          <div className="discover-compose-row">
-            <textarea
-              rows={3}
-              value={prompt}
-              disabled={scanning}
-              onChange={(e) => setPrompt(e.target.value)}
-              placeholder="Tell me what you want in the role…"
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  void scan();
-                }
-              }}
-            />
-            <Button
-              disabled={!hasResume || scanning || busy || uploading}
-              onClick={() => void scan()}
-            >
-              {scanning ? (
+        </div>
+      )}
+
+      {!hasMatches && (
+        <div className="discover-stage">
+          <div className="discover-filter-row">
+            <label className="discover-filter-box">
+              <span>Job Title</span>
+              <select
+                value={title}
+                disabled={locked}
+                aria-label="Job title"
+                onChange={(e) => setTitle(e.target.value)}
+              >
+                {DISCOVER_TITLE_PRESETS.map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="discover-filter-box">
+              <span>Date</span>
+              <select
+                value={postedWithin}
+                disabled={locked}
+                aria-label="Posted date"
+                onChange={(e) => setPostedWithin(e.target.value as PostedWithin)}
+              >
+                {POSTED_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          <div
+            className="workplace-toggle discover-workplace-row"
+            role="group"
+            aria-label="Job type"
+          >
+            {(["remote", "hybrid", "onsite"] as const).map((w) => (
+              <button
+                key={w}
+                type="button"
+                className={workplace === w ? "active" : ""}
+                disabled={locked}
+                onClick={() => setWorkplace(w)}
+              >
+                {w === "remote" ? "Remote" : w === "hybrid" ? "Hybrid" : "Onsite"}
+              </button>
+            ))}
+            <div className="discover-resume-inline">
+              {hasResume ? (
                 <>
-                  <ScanLine size={15} className="spin" />
-                  Scanning…
+                  <FileText size={11} />
+                  <span title={masterResume?.name || "Master Resume"}>
+                    {masterResume?.name || "Master Resume"}
+                  </span>
+                  <label className="text-button">
+                    Replace
+                    <input
+                      type="file"
+                      accept=".pdf,.docx,.txt"
+                      hidden
+                      disabled={locked}
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (file) void uploadResume(file);
+                      }}
+                    />
+                  </label>
                 </>
               ) : (
-                <>
-                  <Send size={15} />
-                  Scan
-                </>
+                <label className="text-button">
+                  <Upload size={11} />
+                  Upload
+                  <input
+                    type="file"
+                    accept=".pdf,.docx,.txt"
+                    hidden
+                    disabled={uploading}
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) void uploadResume(file);
+                    }}
+                  />
+                </label>
               )}
-            </Button>
+            </div>
           </div>
-        </div>
-      </section>
 
-      {showResults && (
-        <section className="panel job-list discover-results">
+          <section className="discover-chatbot-hero">
+            <div className="discover-chat-input">
+              <textarea
+                rows={8}
+                value={prompt}
+                disabled={locked}
+                onChange={(e) => setPrompt(e.target.value)}
+                placeholder="Message Discover — seniority, stack, constraints, must-haves…"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    void scan();
+                  }
+                }}
+              />
+              <div className="discover-chat-search">
+                <Button disabled={locked} onClick={() => void scan()}>
+                  {scanning ? (
+                    <>
+                      <ScanLine size={15} className="spin" />
+                      Crawling…
+                    </>
+                  ) : (
+                    <>
+                      <Search size={15} />
+                      Search
+                    </>
+                  )}
+                </Button>
+              </div>
+            </div>
+          </section>
+
+          {error && <p className="error-text discover-error">{error}</p>}
+        </div>
+      )}
+
+      {hasMatches && (
+        <section className="panel discover-results">
           <div className="panel-header">
             <div>
-              <h2>Scan results</h2>
-              <p>Top {ranked.length} closest unapplied roles</p>
-            </div>
-            <Badge tone="purple">{ranked.length}/10</Badge>
-          </div>
-          {ranked.length ? (
-            ranked.map((job) => {
-              const fit = fitOf(job);
-              const reason = reasonOf(job);
-              return (
-                <article className="job-card discover-card" key={job.id}>
-                  <div className="job-main">
-                    <div className="job-heading">
-                      <button
-                        className="text-button job-title"
-                        onClick={() => onOpenJob(job)}
-                      >
-                        {job.title}
-                      </button>
-                      <Badge tone={fit >= 80 ? "green" : "purple"}>
-                        {fit}% fit
-                      </Badge>
-                    </div>
-                    <div className="job-meta">
-                      <span className="company-name">{job.company}</span>
-                      <span>·</span>
-                      <span>
-                        <MapPin size={12} />
-                        {job.location}
-                      </span>
-                      <span>·</span>
-                      <Badge>
-                        {jobWorkplace(job) === "remote"
-                          ? "Remote"
-                          : jobWorkplace(job) === "hybrid"
-                            ? "Hybrid"
-                            : "Onsite"}
-                      </Badge>
-                    </div>
-                    {reason && <p className="cv-fit-reason">{reason}</p>}
-                    <div className="job-tags">
-                      {job.technologies.slice(0, 5).map((t) => (
-                        <span key={t}>{t}</span>
-                      ))}
-                    </div>
-                    <a
-                      className="discover-apply-link"
-                      href={job.url}
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      {job.url}
-                    </a>
-                  </div>
-                  <div className="job-right discover-card-actions">
-                    <Button onClick={() => void apply(job)}>
-                      <ExternalLink size={14} />
-                      Apply
-                    </Button>
-                    <button
-                      className="icon-btn"
-                      aria-label="Save job"
-                      onClick={() =>
-                        void act("job.save", { id: job.id }, "Job saved")
-                      }
-                    >
-                      <Bookmark size={16} />
-                    </button>
-                    <button
-                      className="icon-btn"
-                      aria-label="Hide job"
-                      onClick={() =>
-                        void act("job.hide", { id: job.id }, "Job hidden")
-                      }
-                    >
-                      <EyeOff size={16} />
-                    </button>
-                  </div>
-                </article>
-              );
-            })
-          ) : (
-            <div className="empty">
-              <h3>No close matches</h3>
+              <h2>Crawled listings</h2>
               <p>
-                Try another option chip, broaden your notes, or add sources in
-                Settings.
+                {crawlStats
+                  ? `Fetched ${crawlStats.crawled} · cleaned ${crawlStats.cleaned} · showing ${crawlJobs.length}`
+                  : `${crawlJobs.length} cleaned roles`}
+                . Select jobs to save into Applications.
               </p>
             </div>
-          )}
+            <div className="discover-results-actions">
+              <Badge tone="purple">{selected.size} selected</Badge>
+              <Button
+                small
+                secondary
+                disabled={locked}
+                onClick={() => {
+                  setCrawlJobs([]);
+                  setSelected(new Set());
+                  setCrawlStats(null);
+                  setShowResults(false);
+                }}
+              >
+                New search
+              </Button>
+              <Button
+                small
+                secondary
+                disabled={locked}
+                onClick={toggleSelectAll}
+              >
+                Select all
+              </Button>
+              <Button
+                small
+                disabled={locked || selected.size === 0}
+                onClick={() => void saveSelected()}
+              >
+                {saving ? "Saving…" : `Save ${selected.size || ""}`.trim()}
+              </Button>
+            </div>
+          </div>
+          <div className="discover-table-wrap">
+            <table className="discover-table">
+              <thead>
+                <tr>
+                  <th>
+                    <span className="sr-only">Select</span>
+                  </th>
+                  <th>Job title</th>
+                  <th>Company</th>
+                  <th>JD</th>
+                  <th>Email</th>
+                  <th>Apply link</th>
+                  <th>Fit</th>
+                </tr>
+              </thead>
+              <tbody>
+                {crawlJobs.map((job) => {
+                  const key = job.crawlKey || job.url;
+                  const fit = fitOf(job);
+                  const email = job.contactEmail?.trim() || "";
+                  return (
+                    <tr key={key}>
+                      <td>
+                        <input
+                          type="checkbox"
+                          checked={selected.has(key)}
+                          disabled={!!job.alreadySaved || locked}
+                          aria-label={`Select ${job.title}`}
+                          onChange={() => toggleSelect(key)}
+                        />
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          className="text-button discover-table-title"
+                          onClick={() => onOpenJob(job)}
+                        >
+                          {job.title}
+                        </button>
+                        {job.alreadySaved && (
+                          <Badge tone="green">Saved</Badge>
+                        )}
+                      </td>
+                      <td>{job.company}</td>
+                      <td>
+                        <a
+                          href={job.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="discover-table-link"
+                        >
+                          <ExternalLink size={13} />
+                          View JD
+                        </a>
+                      </td>
+                      <td>
+                        {email ? (
+                          <a
+                            href={`mailto:${email}`}
+                            className="discover-table-link"
+                          >
+                            <Mail size={13} />
+                            {email}
+                          </a>
+                        ) : (
+                          <span className="discover-table-muted">—</span>
+                        )}
+                      </td>
+                      <td>
+                        <a
+                          href={job.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="discover-table-link"
+                        >
+                          <ExternalLink size={13} />
+                          Open apply
+                        </a>
+                      </td>
+                      <td>
+                        <Badge tone={fit >= 80 ? "green" : "purple"}>
+                          {fit}%
+                        </Badge>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         </section>
       )}
     </div>

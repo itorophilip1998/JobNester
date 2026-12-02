@@ -1,6 +1,6 @@
 from fastapi import HTTPException
 
-from app.config import gemini_configured
+from app.config import llm_configured
 from app.schemas import ComposeRequest, ComposeResponse
 from app.services.gemini import gemini_json
 
@@ -30,7 +30,7 @@ async def compose_application(data: ComposeRequest) -> ComposeResponse:
         raise HTTPException(
             422, "Confirm your professional evidence before composing an application"
         )
-    if not data.useAi or not gemini_configured():
+    if not data.useAi or not llm_configured(data.provider, data.apiKey, data.model):
         return deterministic_compose(data)
     evidence = [
         {"company": e.company, "role": e.role, "text": e.text[:500]}
@@ -59,6 +59,9 @@ async def compose_application(data: ComposeRequest) -> ComposeResponse:
             "mode": data.mode.name,
             "existingCoverLetter": data.coverLetter[:8000],
         },
+        api_key=data.apiKey,
+        model=data.model,
+        provider=data.provider,
     )
     subject = str(result.get("subject") or "").strip()[:300]
     body = str(result.get("body") or "").strip()[:20000]

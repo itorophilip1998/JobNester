@@ -6,6 +6,9 @@ import {
   applyTransition,
   canonicalUrl,
   matchAll,
+  structuredFromPlainText,
+  plainTextFromStructured,
+  applyBoldTerms,
 } from "@jobnester/core";
 
 function demoAction(s: AppState, action: string, d: any): AppState {
@@ -83,6 +86,7 @@ function demoAction(s: AppState, action: string, d: any): AppState {
       discoveryTitle: d.title,
       discoveryWorkplace: d.workplace,
       discoveryPrompt: d.prompt || "",
+      discoveryPostedWithin: d.postedWithin || "7d",
       ...(d.masterResume !== undefined
         ? { masterResume: d.masterResume }
         : {}),
@@ -95,6 +99,7 @@ function demoAction(s: AppState, action: string, d: any): AppState {
       discoveryTitle: d.title,
       discoveryWorkplace: d.workplace,
       discoveryPrompt: d.prompt || "",
+      discoveryPostedWithin: d.postedWithin || "7d",
     };
     // Ranking returned by WorkspaceShell act() wrapper in demo mode.
   }
@@ -267,6 +272,75 @@ function demoAction(s: AppState, action: string, d: any): AppState {
     );
   }
   if (action === "settings.save") n.settings = d;
+  if (action === "discovery.keep") {
+    for (const row of (d.jobs || []) as any[]) {
+      const url = canonicalUrl(row.url);
+      if (n.jobs.some((j) => canonicalUrl(j.url) === url)) continue;
+      const job = matchAll(
+        {
+          id: crypto.randomUUID(),
+          company: row.company,
+          title: row.title,
+          location: row.location || "Not specified",
+          remote: !!row.remote,
+          workplaceType: row.workplaceType,
+          countries: row.countries || [],
+          worldwide: !!row.worldwide,
+          salary: row.salary || "Not disclosed",
+          salaryMin: row.salaryMin ?? null,
+          employment: row.employment || "Not specified",
+          technologies: row.technologies || [],
+          description: row.description,
+          url,
+          contactEmail: row.contactEmail || null,
+          source: row.source || "Demo",
+          sourceId: row.sourceId || crypto.randomUUID(),
+          postedAt: row.postedAt || now,
+          discoveredAt: now,
+          active: true,
+          viewed: false,
+          hidden: false,
+          matches: {},
+        },
+        n.profile,
+        n.modes,
+      );
+      n.jobs.unshift(job);
+      n.applications.push({
+        id: crypto.randomUUID(),
+        jobId: job.id,
+        stage: "Saved",
+        resumeId: null,
+        appliedAt: null,
+        followUp: null,
+        contactEmail: job.contactEmail || null,
+        events: [
+          {
+            id: crypto.randomUUID(),
+            type: "saved",
+            at: now,
+            note: "Saved from Discover crawl",
+          },
+        ],
+      });
+    }
+  }
+  if (action === "ai.credentials.save") {
+    n.settings = {
+      ...n.settings,
+      aiProvider: d.provider || n.settings.aiProvider || "gemini",
+      aiModel: d.model || n.settings.aiModel,
+      ...(d.provider === "gemini" || (!d.provider && d.model)
+        ? { geminiModel: d.model }
+        : {}),
+    };
+    localStorage.setItem("jobnester-demo-ai-configured", "1");
+    n.aiConfigured = true;
+  }
+  if (action === "ai.credentials.clear") {
+    localStorage.removeItem("jobnester-demo-ai-configured");
+    n.aiConfigured = false;
+  }
   if (action === "source.add")
     n.sources.push({
       ...d,
@@ -348,6 +422,105 @@ function demoAction(s: AppState, action: string, d: any): AppState {
     throw Error(
       "Sending via Gmail is available in the live app after connecting Gmail with send permission.",
     );
+  }
+  if (action === "resumeLibrary.create") {
+    if (!n.resumeLibrary) n.resumeLibrary = [];
+    const makeDefault = !!d.makeDefault || n.resumeLibrary.length === 0;
+    if (makeDefault)
+      n.resumeLibrary = n.resumeLibrary.map((r) => ({ ...r, isDefault: false }));
+    const structured = structuredFromPlainText(d.plainText);
+    const item = {
+      id: crypto.randomUUID(),
+      name: d.name,
+      sourceUrl: d.sourceUrl || "",
+      plainText: d.plainText,
+      structured,
+      isDefault: makeDefault,
+      createdAt: now,
+      updatedAt: now,
+    };
+    n.resumeLibrary.unshift(item);
+    if (makeDefault)
+      n.settings.masterResume = {
+        url: item.sourceUrl,
+        name: item.name,
+        uploadedAt: now,
+      };
+    (n as any).__lastLibraryItem = item;
+  }
+  if (action === "resumeLibrary.setDefault") {
+    n.resumeLibrary = (n.resumeLibrary || []).map((r) => ({
+      ...r,
+      isDefault: r.id === d.id,
+    }));
+    const item = n.resumeLibrary.find((r) => r.id === d.id);
+    if (item)
+      n.settings.masterResume = {
+        url: item.sourceUrl,
+        name: item.name,
+        uploadedAt: now,
+      };
+  }
+  if (action === "resumeLibrary.delete") {
+    const wasDefault = n.resumeLibrary?.find((r) => r.id === d.id)?.isDefault;
+    n.resumeLibrary = (n.resumeLibrary || []).filter((r) => r.id !== d.id);
+    if (wasDefault && n.resumeLibrary[0]) {
+      n.resumeLibrary[0].isDefault = true;
+      n.settings.masterResume = {
+        url: n.resumeLibrary[0].sourceUrl,
+        name: n.resumeLibrary[0].name,
+        uploadedAt: now,
+      };
+    } else if (!n.resumeLibrary.length) n.settings.masterResume = null;
+  }
+  if (action === "studio.jd.scrape") {
+    (n as any).__lastScrape = {
+      url: d.url,
+      title: "Demo role",
+      company: "Demo Co",
+      description:
+        "We are hiring a strong engineer. Must have TypeScript, React, Node, and system design experience. Remote-friendly IC role with ownership of product delivery.",
+    };
+  }
+  if (action === "studio.enrich") {
+    if (!n.studioDrafts) n.studioDrafts = [];
+    const library = (n.resumeLibrary || []).find(
+      (r) => r.id === d.libraryResumeId,
+    );
+    if (!library) throw Error("Select a library resume first.");
+    const jdText =
+      d.jdText ||
+      "We need TypeScript, React, and Node experience for a senior product engineering role.";
+    const structured = applyBoldTerms(library.structured, d.boldTerms || []);
+    const draft = {
+      id: crypto.randomUUID(),
+      libraryResumeId: library.id,
+      name: `${library.name} · tailored`,
+      jdUrl: d.jdUrl || "",
+      jdText,
+      boldTerms: d.boldTerms || [],
+      plainText: plainTextFromStructured(structured),
+      structured,
+      shareToken: null,
+      publishedAt: null,
+      shareUrl: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    n.studioDrafts.unshift(draft);
+    (n as any).__lastStudioDraft = draft;
+  }
+  if (action === "studio.publish") {
+    const draft = (n.studioDrafts || []).find((x) => x.id === d.draftId);
+    if (!draft) throw Error("Draft not found");
+    draft.shareToken = draft.shareToken || crypto.randomUUID().slice(0, 18);
+    draft.publishedAt = draft.publishedAt || now;
+    draft.shareUrl = `https://demo.jobnester.local/api/public/studio/${draft.shareToken}`;
+    draft.updatedAt = now;
+    (n as any).__lastStudioDraft = draft;
+  }
+  if (action === "studio.deleteDraft") {
+    n.studioDrafts = (n.studioDrafts || []).filter((x) => x.id !== d.draftId);
   }
   if (action === "scan")
     throw Error(

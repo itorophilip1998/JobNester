@@ -112,6 +112,56 @@ export interface Match {
   cvFit?: CvFit;
 }
 export type WorkplaceType = "remote" | "hybrid" | "onsite";
+export type PostedWithin = "any" | "24h" | "3d" | "7d" | "30d";
+export const POSTED_WITHIN_MS: Record<Exclude<PostedWithin, "any">, number> = {
+  "24h": 24 * 60 * 60 * 1000,
+  "3d": 3 * 24 * 60 * 60 * 1000,
+  "7d": 7 * 24 * 60 * 60 * 1000,
+  "30d": 30 * 24 * 60 * 60 * 1000,
+};
+export const DISCOVER_TITLE_PRESETS = [
+  "Fullstack Engineer",
+  "DevOps and Cloud/Platform Engineer",
+  "AI and ML Engineer",
+  "Mobile Engineer",
+  "Software Engineer",
+  "Frontend Engineer",
+  "Backend Engineer",
+] as const;
+export type DiscoverTitlePreset = (typeof DISCOVER_TITLE_PRESETS)[number];
+export const ALLOWED_GEMINI_MODELS = [
+  "gemini-2.0-flash",
+  "gemini-2.0-flash-001",
+  "gemini-2.5-flash",
+  "gemini-2.5-pro",
+] as const;
+export type GeminiModel = (typeof ALLOWED_GEMINI_MODELS)[number];
+export function isAllowedGeminiModel(model: string): model is GeminiModel {
+  return (ALLOWED_GEMINI_MODELS as readonly string[]).includes(model);
+}
+export const AI_PROVIDERS = ["gemini", "openai", "anthropic"] as const;
+export type AiProvider = (typeof AI_PROVIDERS)[number];
+export const AI_PROVIDER_MODELS: Record<AiProvider, readonly string[]> = {
+  gemini: ALLOWED_GEMINI_MODELS,
+  openai: ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1"],
+  anthropic: [
+    "claude-3-5-haiku-latest",
+    "claude-3-5-sonnet-latest",
+    "claude-sonnet-4-0",
+  ],
+};
+export function isAiProvider(value: string): value is AiProvider {
+  return (AI_PROVIDERS as readonly string[]).includes(value);
+}
+export function modelsForProvider(provider: AiProvider): readonly string[] {
+  return AI_PROVIDER_MODELS[provider] || AI_PROVIDER_MODELS.gemini;
+}
+export function isAllowedAiModel(provider: AiProvider, model: string): boolean {
+  return modelsForProvider(provider).includes(model);
+}
+export function defaultModelForProvider(provider: AiProvider): string {
+  return modelsForProvider(provider)[0] || AI_PROVIDER_MODELS.gemini[0];
+}
 export interface Job {
   id: string;
   company: string;
@@ -258,6 +308,170 @@ export interface MasterResume {
   name: string;
   uploadedAt: string;
 }
+export interface ResumeTextRun {
+  text: string;
+  bold?: boolean;
+}
+export interface ResumeSection {
+  id: string;
+  heading: string;
+  lines: ResumeTextRun[][];
+}
+export interface StructuredResume {
+  title?: string;
+  sections: ResumeSection[];
+}
+export interface ResumeLibraryItem {
+  id: string;
+  name: string;
+  sourceUrl: string;
+  plainText: string;
+  structured: StructuredResume;
+  isDefault: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+export interface StudioDraft {
+  id: string;
+  libraryResumeId: string | null;
+  name: string;
+  jdUrl: string;
+  jdText: string;
+  boldTerms: string[];
+  plainText: string;
+  structured: StructuredResume;
+  shareToken: string | null;
+  publishedAt: string | null;
+  shareUrl?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+export function plainTextFromStructured(doc: StructuredResume): string {
+  const blocks: string[] = [];
+  if (doc.title?.trim()) blocks.push(doc.title.trim());
+  for (const section of doc.sections || []) {
+    if (section.heading?.trim()) blocks.push(section.heading.trim());
+    for (const line of section.lines || []) {
+      blocks.push((line || []).map((run) => run.text || "").join(""));
+    }
+    blocks.push("");
+  }
+  return blocks.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+export function structuredFromPlainText(text: string): StructuredResume {
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const title = (lines[0] || "Resume").trim() || "Resume";
+  const sections: ResumeSection[] = [];
+  let current: ResumeSection = {
+    id: "body",
+    heading: "",
+    lines: [],
+  };
+  const heading =
+    /^(SUMMARY|SKILLS|EXPERIENCE|EDUCATION|PROJECTS|CERTIFICATIONS|COVER LETTER|PROFESSIONAL SUMMARY|WORK EXPERIENCE|TECHNICAL SKILLS)$/i;
+  for (let i = 1; i < lines.length; i++) {
+    const raw = lines[i] ?? "";
+    if (heading.test(raw.trim())) {
+      if (current.heading || current.lines.length)
+        sections.push(current);
+      current = {
+        id: raw.trim().toLowerCase().replace(/\s+/g, "-") || `s${i}`,
+        heading: raw.trim(),
+        lines: [],
+      };
+      continue;
+    }
+    current.lines.push([{ text: raw }]);
+  }
+  if (current.heading || current.lines.length) sections.push(current);
+  if (!sections.length)
+    sections.push({
+      id: "body",
+      heading: "",
+      lines: lines.slice(1).map((l) => [{ text: l }]),
+    });
+  return { title, sections };
+}
+export function applyBoldTerms(
+  doc: StructuredResume,
+  terms: string[],
+): StructuredResume {
+  const cleaned = terms
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2)
+    .slice(0, 40);
+  if (!cleaned.length) return doc;
+  const patterns = cleaned
+    .map((term) => {
+      try {
+        return new RegExp(
+          term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+          "gi",
+        );
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean) as RegExp[];
+  const boldLine = (runs: ResumeTextRun[]): ResumeTextRun[] => {
+    const text = runs.map((r) => r.text).join("");
+    if (!text) return runs;
+    type Mark = { start: number; end: number };
+    const marks: Mark[] = [];
+    for (const re of patterns) {
+      re.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(text))) {
+        marks.push({ start: m.index, end: m.index + m[0].length });
+        if (!re.global) break;
+      }
+    }
+    if (!marks.length) return [{ text }];
+    marks.sort((a, b) => a.start - b.start || b.end - a.end);
+    const merged: Mark[] = [];
+    for (const mark of marks) {
+      const last = merged[merged.length - 1];
+      if (last && mark.start <= last.end)
+        last.end = Math.max(last.end, mark.end);
+      else merged.push({ ...mark });
+    }
+    const out: ResumeTextRun[] = [];
+    let cursor = 0;
+    for (const mark of merged) {
+      if (mark.start > cursor)
+        out.push({ text: text.slice(cursor, mark.start) });
+      out.push({ text: text.slice(mark.start, mark.end), bold: true });
+      cursor = mark.end;
+    }
+    if (cursor < text.length) out.push({ text: text.slice(cursor) });
+    return out;
+  };
+  return {
+    title: doc.title,
+    sections: (doc.sections || []).map((section) => ({
+      ...section,
+      lines: (section.lines || []).map(boldLine),
+    })),
+  };
+}
+export function markdownFromStructured(doc: StructuredResume): string {
+  const parts: string[] = [];
+  if (doc.title?.trim()) parts.push(doc.title.trim(), "");
+  for (const section of doc.sections || []) {
+    if (section.heading?.trim()) parts.push(section.heading.trim());
+    for (const line of section.lines || []) {
+      parts.push(
+        (line || [])
+          .map((run) =>
+            run.bold ? `**${run.text.replace(/\*\*/g, "")}**` : run.text,
+          )
+          .join(""),
+      );
+    }
+    parts.push("");
+  }
+  return parts.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
 export interface Settings {
   dailyTarget: number;
   scanTime: string;
@@ -266,6 +480,11 @@ export interface Settings {
   discoveryTitle?: string;
   discoveryWorkplace?: WorkplaceType;
   discoveryPrompt?: string;
+  discoveryPostedWithin?: PostedWithin;
+  /** @deprecated Prefer aiProvider + aiModel */
+  geminiModel?: GeminiModel | string;
+  aiProvider?: AiProvider | string;
+  aiModel?: string;
   masterResume?: MasterResume | null;
 }
 export interface Task {
@@ -307,6 +526,8 @@ export interface AppState {
   jobs: Job[];
   applications: Application[];
   resumes: Resume[];
+  resumeLibrary: ResumeLibraryItem[];
+  studioDrafts: StudioDraft[];
   portfolio: Portfolio;
   sources: Source[];
   settings: Settings;
@@ -316,6 +537,7 @@ export interface AppState {
   threads: MailThread[];
   gmailConnected: boolean;
   linkedinConnected?: boolean;
+  aiConfigured?: boolean;
   contactRecipient?: string;
   emailDeliveryConfigured?: boolean;
 }
@@ -336,6 +558,8 @@ export function emptyState(): AppState {
     jobs: [],
     applications: [],
     resumes: [],
+    resumeLibrary: [],
+    studioDrafts: [],
     portfolio: {
       name: "",
       headline: "",
@@ -356,9 +580,13 @@ export function emptyState(): AppState {
       scanTime: "07:00",
       scanEnabled: false,
       aiBudget: 10,
-      discoveryTitle: "Full Stack Engineer",
+      discoveryTitle: "Fullstack Engineer",
       discoveryWorkplace: "remote",
       discoveryPrompt: "",
+      discoveryPostedWithin: "7d",
+      geminiModel: "gemini-2.0-flash",
+      aiProvider: "gemini",
+      aiModel: "gemini-2.0-flash",
       masterResume: null,
     },
     tasks: [],
@@ -366,6 +594,7 @@ export function emptyState(): AppState {
     inquiries: [],
     threads: [],
     gmailConnected: false,
+    aiConfigured: false,
   };
 }
 export const normalize = (s: string) =>
@@ -485,6 +714,23 @@ export function jobWorkplace(job: Job): WorkplaceType {
   if (job.workplaceType) return job.workplaceType;
   return job.remote ? "remote" : "onsite";
 }
+export function postedWithinMs(
+  postedWithin: PostedWithin | undefined,
+): number | null {
+  if (!postedWithin || postedWithin === "any") return null;
+  return POSTED_WITHIN_MS[postedWithin];
+}
+export function isPostedWithin(
+  postedAt: string,
+  postedWithin: PostedWithin | undefined,
+  now = Date.now(),
+): boolean {
+  const windowMs = postedWithinMs(postedWithin);
+  if (windowMs == null) return true;
+  const t = new Date(postedAt).getTime();
+  if (Number.isNaN(t)) return true;
+  return now - t <= windowMs;
+}
 /** Rank unapplied Discover matches: CV fit first, then keyword score. */
 export function rankDiscoverJobs(
   jobs: Job[],
@@ -492,15 +738,24 @@ export function rankDiscoverJobs(
     modeId: string;
     workplace: WorkplaceType;
     title?: string;
+    postedWithin?: PostedWithin;
     appliedJobIds?: Set<string>;
     limit?: number;
+    now?: number;
   },
 ): Job[] {
   const title = normalize(opts.title || "");
   const titleTokens = title.split(" ").filter((t) => t.length > 2);
   const applied = opts.appliedJobIds || new Set<string>();
   const limit = opts.limit ?? 10;
-  const base = jobs.filter((j) => j.active && !j.hidden && !applied.has(j.id));
+  const now = opts.now ?? Date.now();
+  const base = jobs.filter(
+    (j) =>
+      j.active &&
+      !j.hidden &&
+      !applied.has(j.id) &&
+      isPostedWithin(j.postedAt, opts.postedWithin, now),
+  );
   const scoreOf = (j: Job) => {
     const m = j.matches[opts.modeId];
     return m?.cvFit?.score ?? m?.score ?? 0;
@@ -524,6 +779,50 @@ export function rankDiscoverJobs(
   const byTitle = sortTake(base.filter(titleHit));
   if (byTitle.length) return byTitle;
   return sortTake(base);
+}
+export function buildExternalJobSearchLinks(opts: {
+  title: string;
+  workplace: WorkplaceType;
+  prompt?: string;
+}): { label: string; href: string }[] {
+  const title = (opts.title || "Software Engineer").trim();
+  const promptBits = (opts.prompt || "")
+    .split(/[\n,]+/)
+    .map((x) => x.trim())
+    .filter(Boolean)
+    .slice(0, 4)
+    .join(" ");
+  const q = [title, promptBits].filter(Boolean).join(" ").trim();
+  const encoded = encodeURIComponent(q);
+  const remote =
+    opts.workplace === "remote"
+      ? "remote"
+      : opts.workplace === "hybrid"
+        ? "hybrid"
+        : "";
+  const indeedQ = encodeURIComponent([q, remote].filter(Boolean).join(" "));
+  return [
+    {
+      label: "LinkedIn",
+      href: `https://www.linkedin.com/jobs/search/?keywords=${encoded}${
+        opts.workplace === "remote" ? "&f_WT=2" : ""
+      }`,
+    },
+    {
+      label: "Indeed",
+      href: `https://www.indeed.com/jobs?q=${indeedQ}${
+        opts.workplace === "remote" ? "&sc=0kf%3Aattr(DSQF7)%3B" : ""
+      }`,
+    },
+    {
+      label: "Jobright",
+      href: `https://jobright.ai/?q=${encoded}`,
+    },
+    {
+      label: "Fullstack",
+      href: `https://talent.fullstack.com/jobs?q=${encoded}`,
+    },
+  ];
 }
 export function composeResume(
   profile: Profile,

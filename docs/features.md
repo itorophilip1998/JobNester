@@ -32,16 +32,19 @@ Product contract for the single-owner Docker stack.
 - Master profile + evidence library (kept in sync from Master CV)
 - Four editable career modes (titles, keywords, weights)
 - Daily target (10–500, Discover uses 10), scan schedule, AI budget
+- **AI engine:** provider (**Gemini** / OpenAI / Anthropic) → allowlisted model → optional owner API key (`ai.credentials.save` / `clear`); key sealed with `TOKEN_ENCRYPTION_KEY` on `Integration` provider `llm`; `/api/state` exposes only `aiConfigured` (never the key)
 - Greenhouse / Lever / Ashby sources; Gmail and LinkedIn connections
 
-## E. Discover Jobs (resume-gated matcher)
+## E. Discover Jobs (crawl → clean → choose → save)
 
-- Master Resume upload required before Search; saved to profile + Master CV and reused everywhere
-- Search composer: job title (default **Full Stack Engineer**), workplace (**Remote** / Hybrid / Onsite), large requirements chat prompt
-- `discovery.search` → optional board scan + `/v1/jobs/search-intent` + CV-fit ranking → **top 10** unapplied matches
-- Job cards show fit %, workplace, and employer **Apply** link; Apply opens the listing and marks Applied so the job never reappears in Discover
-- Collectors set `workplaceType`; keyword + Gemini CV-fit (`/v1/jobs/fit`) power ranking
-- Manual import still available from job detail flows; Save / Hide remain secondary actions
+- Calm search form: resume chip, title dropdown, posted-date window, workplace, requirements notes, **Search**
+- `discovery.crawl` live-fetches Greenhouse / Lever / Ashby boards (seeds starter boards if none), cleans/dedupes, ranks by title/workplace/`postedAt`/CV fit, and returns a **preview table** without writing to the DB
+- Results appear **only after** crawl returns matches; table: select, title, company, JD, email, apply link, fit
+- `discovery.keep` saves selected rows into Jobs + **Applications (Saved)** for later review
+- Deep-link shortcuts open LinkedIn, Indeed, Jobright, and Fullstack (no scraping of those sites)
+- Full-viewport staged loading overlay during crawl/clean/preview
+- Title presets: Fullstack / DevOps and Cloud/Platform / AI and ML / Mobile / Software / Frontend / Backend / Other…
+- Posted window: Any / 24h / 3d / **7d** / 30d
 
 ## F. Applications and Gmail apply
 
@@ -56,6 +59,15 @@ Product contract for the single-owner Docker stack.
 - PDF/DOCX export (Playwright HTML→PDF with pdfkit fallback); TXT in demo
 - Standard Master CV export independent of job-tailored versions
 
+## G2. Resume Studio (library + JD enrich + share)
+
+- Sidebar **Resume Studio** with multi-resume library; one **default** (also used by Discover)
+- Upload in Studio or select an existing library resume
+- Scrape a public JD URL (`studio.jd.scrape`, SSRF-safe) or paste JD text
+- Structure-preserving enrich (`POST /v1/resumes/enrich`): only add/lightly edit inside the selected resume’s style; optional bold terms
+- Publish share link: `GET /api/public/studio/:token` (PDF); draft download with inline bold
+- Recruiter nav item removed (CRUD still unused in API)
+
 ## H. Integrations
 
 - Gmail OAuth (read + send); thread sync and manual job linking
@@ -66,13 +78,14 @@ Product contract for the single-owner Docker stack.
 
 - Role kit (questions, coding, system design, outline); Gemini or fallback
 
-## J. Recruiters, inbox, inquiries
+## J. Inbox, inquiries
 
-- Recruiter CRUD; Gmail inbox categories; portfolio inquiry list/delivery
+- Gmail inbox categories; portfolio inquiry list/delivery
+- Recruiter UI removed from sidebar
 
-## K. AI (Python / Gemini)
+## K. AI (Python / multi-provider)
 
-- `/health`, `/v1/resumes/generate`, `/v1/applications/compose`, `/v1/interviews/prepare`, `/v1/portfolio/from-cv`, `/v1/cv/chat`, `/v1/jobs/fit`, `/v1/jobs/search-intent`
+- `/health`, `/v1/resumes/generate`, `/v1/resumes/enrich`, `/v1/applications/compose`, `/v1/interviews/prepare`, `/v1/portfolio/from-cv`, `/v1/cv/chat`, `/v1/jobs/fit`, `/v1/jobs/search-intent`
 - Internal bearer token; budget ledger; never invent career claims
 
 ## L. Demo vs live + ops
