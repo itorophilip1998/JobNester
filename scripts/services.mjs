@@ -123,7 +123,7 @@ async function configure() {
 async function main() {
   if (!supported.includes(action)) {
     console.log(
-      "Usage: ./start.sh start|stop|restart|status|logs [service]|config\n   or: node scripts/services.mjs start|stop|restart|status|logs [service]|config",
+      "Usage: ./scripts/start.sh start|stop|restart|status|logs [service]|config\n   or: node scripts/services.mjs start|stop|restart|status|logs [service]|config",
     );
     process.exitCode = 1;
     return;
@@ -166,12 +166,12 @@ async function main() {
       ]);
     } catch (error) {
       console.error(
-        "Startup did not complete. Run ./start.sh status and ./start.sh logs <service> to inspect it. Existing data volumes are preserved.",
+        "Startup did not complete. Run ./scripts/start.sh status and ./scripts/start.sh logs <service> to inspect it. Existing data volumes are preserved.",
       );
       throw error;
     }
     console.log(
-      "\nJobNester is ready (Docker).\n  Next.js web  http://localhost:3000\n  NestJS API   http://localhost:4000/api/health\n  Python AI    http://localhost:8000/health\n\nStop:   ./stop.sh   or   npm stop\nLogs:   ./start.sh logs api\nStatus: ./start.sh status\n",
+      "\nJobNester is ready (Docker).\n  Next.js web  http://localhost:3000\n  NestJS API   http://localhost:4000/api/health\n  Python AI    http://localhost:8000/health\n\nStop:   ./scripts/stop.sh   or   npm stop\nLogs:   ./scripts/start.sh logs api\nStatus: ./scripts/start.sh status\n",
     );
   } else if (action === "stop") {
     await compose(["stop"]);

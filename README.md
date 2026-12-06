@@ -9,7 +9,7 @@ Feature catalog: [docs/features.md](./docs/features.md). Module maps: [docs/arch
 JobNester runs as a full Docker Compose stack. From the project root:
 
 ```sh
-./start.sh
+./scripts/start.sh
 ```
 
 Same thing via npm:
@@ -36,14 +36,14 @@ Requires Node.js 22 (launcher only) and Docker with Compose v2. Host Python and 
 | Redis              | localhost:6380                   |
 
 ```sh
-./stop.sh                     # Stop containers; preserve volumes
-./start.sh restart            # Rebuild and start all services
-./start.sh status             # Container health/status
-./start.sh logs api           # Follow one service (web/api/ai/worker/db/redis)
-./start.sh logs               # Follow all logs
-./start.sh setup              # Initialize .env without starting Docker
+./scripts/stop.sh                     # Stop containers; preserve volumes
+./scripts/start.sh restart            # Rebuild and start all services
+./scripts/start.sh status             # Container health/status
+./scripts/start.sh logs api           # Follow one service (web/api/ai/worker/db/redis)
+./scripts/start.sh logs               # Follow all logs
+./scripts/start.sh setup              # Initialize .env without starting Docker
 
-npm stop                      # same as ./stop.sh
+npm stop                      # same as ./scripts/stop.sh
 npm run docker:restart
 npm run docker:status
 npm run logs -- api
