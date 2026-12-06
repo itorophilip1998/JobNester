@@ -91,7 +91,7 @@ Product contract for the single-owner Docker stack.
 ## L. Demo vs live + ops
 
 - Demo when `NEXT_PUBLIC_API_URL` unset
-- `./start.sh` Docker stack: web, api, ai, worker, postgres, redis
+- `./scripts/start.sh` Docker stack: web, api, ai, worker, postgres, redis
 
 ## Out of scope
 
