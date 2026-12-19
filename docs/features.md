@@ -68,16 +68,21 @@ Product contract for the single-owner Docker stack.
 - Publish share link: `GET /api/public/studio/:token` (PDF); draft download with inline bold
 - Recruiter nav item removed (CRUD still unused in API)
 
-## G3. Chrome apply autofill (no auto-submit)
+## G3. Chrome apply autofill + opt-in AI apply
 
 - Manifest V3 extension in `apps/extension` (load unpacked; see that README)
 - Reuses the Clerk session from the JobNester web app in the same browser profile (bridge content script → Bearer token)
-- `GET /api/extension/autofill?url=` returns profile, job, cover letter, and best Studio draft; PDF via existing studio download
+- `GET /api/extension/autofill?url=` returns profile, job, cover letter, answer memory, and best Studio draft; PDF via existing studio download
 - Adapters: Greenhouse, Lever, Ashby + generic heuristic filler; resume file upload via `DataTransfer`
 - Click **Apply** from Discover/Applications hands the draft off; the ATS banner appears immediately and autofills because Apply was the explicit user action
 - After submit, confirm **Applied**, then **Next** opens the next ready job in the same tab
 - Download PDF, Revamp ATS, and edit-note remain available under More — without returning to Studio
-- Never auto-submits. Random ATS visits still require Fill again / popup Fill
+- Default: never auto-submits. Random ATS visits still require Fill again / popup Fill
+- **AI apply** (Settings): `off` | `assist` | `autonomous`
+  - Assist: fill + auto-advance after you submit / Mark Applied
+  - Autonomous: fill and click Submit only when no required fields remain; pauses on captcha / leftovers
+  - Ranked queue via `autoApply.buildQueue` (min score + daily cap)
+  - Answer memory stores reusable replies (including voluntary EEO self-ID) keyed for fast autofill
 - After Submit/Apply click or thank-you URL, confirm prompt marks the job **Applied** (`extension.markApplied`); manual Mark Applied on banner/popup
 - `EXTENSION_ORIGINS` allowlists `chrome-extension://…` for CORS and mutating POSTs
 - Discover / Applications show an “Apply with extension” hint when the bridge is present
@@ -109,4 +114,4 @@ Product contract for the single-owner Docker stack.
 
 ## Out of scope
 
-Multi-user/multi-portfolio, LinkedIn/Indeed scraping, ATS auto-submit (autofill/upload only), guessing recruiter emails, Rust rewrite, free-form conversational career coaching (CV chat is limited to structured Master CV patches), Chrome Web Store publishing pipeline.
+Multi-user/multi-portfolio, LinkedIn/Indeed scraping, unsupervised mass auto-apply without opt-in/caps, guessing recruiter emails, Rust rewrite, free-form conversational career coaching (CV chat is limited to structured Master CV patches), Chrome Web Store publishing pipeline.

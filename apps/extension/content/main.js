@@ -67,6 +67,22 @@
       }
       return false;
     }
+    if (message?.type === "ATTEMPT_SUBMIT") {
+      try {
+        const JN = window.__JOBNESTER_FILL;
+        sendResponse(
+          JN?.attemptSubmit
+            ? JN.attemptSubmit()
+            : { ok: false, reason: "helpers_missing" },
+        );
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return false;
+    }
     if (message?.type !== "AUTOFILL") return false;
     runAutofill(message)
       .then(sendResponse)

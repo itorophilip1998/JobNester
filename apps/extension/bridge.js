@@ -41,6 +41,7 @@
         title: data.title || null,
         company: data.company || null,
         autoFill: data.autoFill !== false && !!data.draftId,
+        autoApplyMode: data.autoApplyMode || "off",
         queue: Array.isArray(data.queue) ? data.queue : [],
       });
     }

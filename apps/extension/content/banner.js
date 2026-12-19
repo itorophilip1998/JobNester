@@ -58,6 +58,38 @@
     return `Filled ${filled || "available"} field${filled === 1 ? "" : "s"}. ${upload}${leftover} Answers you complete are remembered for next time. Review and submit. JobNester never auto-submits.`;
   }
 
+  let autonomousMode = "off";
+
+  async function maybeAutonomousContinue(result) {
+    if (autonomousMode !== "autonomous") return;
+    const remaining = (result?.remaining || []).filter(Boolean);
+    setStatus(
+      remaining.length
+        ? `AI apply paused — still needs you: ${remaining.slice(0, 3).join("; ")}`
+        : "AI apply: submitting…",
+    );
+    const res = await chrome.runtime.sendMessage({
+      type: "AUTONOMOUS_CONTINUE",
+      remaining,
+      tabUrl: location.href,
+    });
+    if (!res?.ok) {
+      const why =
+        res?.reason === "captcha"
+          ? "Captcha detected — complete it, then Mark Applied."
+          : res?.reason === "remaining_fields"
+            ? `AI apply paused — still needs you: ${(res.remaining || remaining).slice(0, 3).join("; ")}`
+            : res?.error || res?.reason || "AI apply paused.";
+      setStatus(why, "error");
+      return;
+    }
+    if (res.advanced) {
+      setStatus("Submitted. Opening next job in the AI apply queue…");
+    } else {
+      setStatus("Submitted and marked Applied. AI apply queue finished.");
+    }
+  }
+
   async function runFill() {
     if (filling) return;
     filling = true;
@@ -69,6 +101,11 @@
       });
       if (!res?.ok) throw new Error(res?.error || "Fill failed");
       setStatus(fillSummary(res.result));
+      // Learn whatever is on the form now so the next ATS can reuse it fast.
+      chrome.runtime
+        .sendMessage({ type: "SAVE_ANSWERS", tabUrl: location.href })
+        .catch(() => {});
+      await maybeAutonomousContinue(res.result);
     } catch (err) {
       setStatus(err instanceof Error ? err.message : String(err), "error");
     } finally {
@@ -153,6 +190,10 @@
           filling = false;
           if (!res?.ok) throw new Error(res?.error || "Fill failed");
           setStatus(fillSummary(res.result));
+          chrome.runtime
+            .sendMessage({ type: "SAVE_ANSWERS", tabUrl: location.href })
+            .catch(() => {});
+          await maybeAutonomousContinue(res.result);
         } else if (action === "download") {
           setStatus("Downloading PDF…");
           const res = await chrome.runtime.sendMessage({
@@ -254,6 +295,7 @@
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.type === "SHOW_APPLY_BANNER") {
+      if (message.autoApplyMode) autonomousMode = message.autoApplyMode;
       render(message.info || {}, {
         autoFill: !!message.autoFill,
         next: message.next || null,
@@ -269,11 +311,20 @@
     if (message?.type === "APPLY_STATUS" && message.status === "applied") {
       currentNext = message.next || currentNext;
       render(currentInfo, { next: currentNext });
-      setStatus(
-        currentNext
-          ? "Applied. Click Next to continue."
-          : "Marked Applied in JobNester.",
-      );
+      const autoAdvance =
+        autonomousMode === "assist" || autonomousMode === "autonomous";
+      if (autoAdvance && currentNext) {
+        setStatus("Applied. Opening next job in the AI apply queue…");
+        chrome.runtime
+          .sendMessage({ type: "OPEN_NEXT_APPLY" })
+          .catch(() => {});
+      } else {
+        setStatus(
+          currentNext
+            ? "Applied. Click Next to continue."
+            : "Marked Applied in JobNester.",
+        );
+      }
       sendResponse({ ok: true });
       return false;
     }
@@ -290,6 +341,7 @@
     .sendMessage({ type: "APPLY_PAGE_READY", url: location.href })
     .then((res) => {
       if (res?.ok && res.showBanner) {
+        autonomousMode = res.autoApplyMode || "off";
         render(res.info || {}, {
           autoFill: !!res.autoFill,
           next: res.next || null,

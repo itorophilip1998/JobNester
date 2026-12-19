@@ -367,7 +367,7 @@
   };
 
   JN.isEeoLabel = function isEeoLabel(label) {
-    return /gender|hispanic|latino|veteran|race|ethnicity|disability|eeo|sexual|pronoun|protected veteran/i.test(
+    return /gender|hispanic|latino|veteran|race|ethnicity|disability|eeo|sexual|pronoun|protected veteran|self-identification|self identification/i.test(
       label || "",
     );
   };
@@ -381,7 +381,7 @@
 
   JN.answerMemoryKey = function answerMemoryKey(label, company) {
     const text = JN.normalizeKeyPart(label);
-    if (!text || JN.isEeoLabel(label)) return "";
+    if (!text) return "";
     if (/sponsor|visa/.test(text)) return "visa_sponsorship";
     if (/employment agreement|post employment|restriction/.test(text))
       return "employment_agreements";
@@ -401,15 +401,51 @@
         .slice(0, 40);
       return slug ? `previously_worked_${slug}` : "previously_worked";
     }
+    // Voluntary self-ID — remember for autofill (Gender, Hispanic/Latino, …)
+    if (/^gender$|gender identity|what is your gender|select.*gender/.test(text))
+      return "eeo_gender";
+    if (/hispanic|latino/.test(text)) return "eeo_hispanic_latino";
+    if (/race|ethnicity|racial/.test(text)) return "eeo_race_ethnicity";
+    if (/protected veteran|veteran status|^veteran$/.test(text))
+      return "eeo_veteran";
+    if (/disability|disabled/.test(text)) return "eeo_disability";
+    if (/pronoun/.test(text)) return "eeo_pronoun";
+    if (/sexual orientation/.test(text)) return "eeo_sexual_orientation";
+    if (JN.isEeoLabel(label))
+      return `eeo_${text.replace(/\s+/g, "_").slice(0, 80)}`;
     return `q_${text.replace(/\s+/g, "_").slice(0, 80)}`;
+  };
+
+  JN.indexAnswerMemory = function indexAnswerMemory(memory) {
+    const index = Object.create(null);
+    for (const item of memory || []) {
+      if (!item?.key || !item.value) continue;
+      index[item.key] = item;
+    }
+    return index;
   };
 
   JN.memoryValue = function memoryValue(profile, label, company) {
     const memory = profile?.answerMemory || [];
+    if (!memory.length && !profile?.answerMemoryIndex) return "";
     const key = JN.answerMemoryKey(label, company);
     if (!key) return "";
-    const hit = memory.find((item) => item.key === key);
-    return hit?.value || "";
+    const index =
+      profile.answerMemoryIndex ||
+      JN.indexAnswerMemory(memory);
+    if (index[key]?.value) return index[key].value;
+    const text = JN.normalizeKeyPart(label);
+    if (!text) return "";
+    for (const item of Object.values(index)) {
+      if (!item?.value) continue;
+      if (item.key === key) return item.value;
+      if (item.key.startsWith(key + "_") || key.startsWith(item.key + "_"))
+        return item.value;
+      const lab = JN.normalizeKeyPart(item.label || "");
+      if (lab && (lab.includes(text) || text.includes(lab)) && lab.length > 8)
+        return item.value;
+    }
+    return "";
   };
 
   JN.captureAnswers = function captureAnswers(company) {
@@ -431,7 +467,7 @@
         continue;
       }
       const label = JN.labelText(el);
-      if (!label || JN.isEeoLabel(label)) continue;
+      if (!label) continue;
       if (/first name|last name|email|phone|resume|cover letter|recaptcha/.test(label))
         continue;
       const key = JN.answerMemoryKey(label, company);
@@ -459,10 +495,13 @@
   };
 
   JN.fillFromMemory = async function fillFromMemory(payload) {
-    const profile = payload.profile || {};
+    const profile = { ...(payload.profile || {}) };
     const company = payload.job?.company || "";
     const memory = profile.answerMemory || [];
-    if (!memory.length) return [];
+    if (!memory.length && !profile.answerMemoryIndex) return [];
+    // Build once per fill pass for O(1) key hits.
+    profile.answerMemoryIndex =
+      profile.answerMemoryIndex || JN.indexAnswerMemory(memory);
     const filled = [];
     const nodes = [
       ...document.querySelectorAll("input, textarea, select, [role='combobox']"),
@@ -474,7 +513,7 @@
     );
     for (const el of nodes) {
       const label = JN.labelText(el);
-      if (!label || JN.isEeoLabel(label)) continue;
+      if (!label) continue;
       const wanted = JN.memoryValue(profile, label, company);
       if (!wanted) continue;
       if (JN.isCombobox(el) || el.tagName === "SELECT") {
@@ -500,7 +539,7 @@
 
     for (const el of nodes) {
       const label = JN.labelText(el);
-      if (JN.isEeoLabel(label)) continue;
+      // EEO / voluntary self-ID is filled from answer memory, not profile heuristics.
 
       let wanted = JN.memoryValue(profile, label, company);
       if (!wanted) {
@@ -563,5 +602,54 @@
       if (pretty && !leftover.includes(pretty)) leftover.push(pretty.slice(0, 90));
     }
     return leftover.slice(0, 8);
+  };
+
+  JN.hasBlockingCaptcha = function hasBlockingCaptcha() {
+    return !!document.querySelector(
+      'iframe[src*="recaptcha"], iframe[src*="hcaptcha"], .g-recaptcha, [data-sitekey]',
+    );
+  };
+
+  /** Click the primary ATS submit control. Used only in opt-in autonomous mode. */
+  JN.attemptSubmit = function attemptSubmit() {
+    if (JN.hasBlockingCaptcha()) {
+      return { ok: false, reason: "captcha" };
+    }
+    const candidates = [
+      ...document.querySelectorAll(
+        'button, input[type="submit"], input[type="button"], a[role="button"], [role="button"]',
+      ),
+    ].filter((el) => JN.isVisible(el));
+    const scored = candidates
+      .map((el) => {
+        const text = [
+          el.innerText || "",
+          el.value || "",
+          el.getAttribute("aria-label") || "",
+          el.getAttribute("name") || "",
+          el.id || "",
+        ]
+          .join(" ")
+          .toLowerCase()
+          .replace(/\s+/g, " ");
+        let score = 0;
+        if (/\bsubmit application\b|\bsubmit my application\b/.test(text))
+          score += 8;
+        else if (/\bsubmit\b/.test(text)) score += 6;
+        else if (/\bapply\b/.test(text) && !/\bapply with\b|\blinkedin\b/.test(text))
+          score += 5;
+        else if (/\bsend application\b|\bfinish\b|\bcomplete application\b/.test(text))
+          score += 5;
+        if (el.type === "submit") score += 2;
+        if (/cancel|back|save draft|previous|next step|continue/.test(text))
+          score -= 6;
+        return { el, score, text };
+      })
+      .filter((row) => row.score >= 5)
+      .sort((a, b) => b.score - a.score);
+    const best = scored[0];
+    if (!best) return { ok: false, reason: "no_submit_button" };
+    best.el.click();
+    return { ok: true, label: (best.text || "submit").slice(0, 80) };
   };
 })();
