@@ -200,7 +200,21 @@ export class ExtensionController {
           label: item.label,
           value: item.value,
           kind: item.kind,
+          updatedAt: item.updatedAt,
         })),
+        answerMemoryIndex: Object.fromEntries(
+          (profile.answerMemory || [])
+            .filter((item) => item?.key && item?.value)
+            .map((item) => [
+              item.key,
+              {
+                key: item.key,
+                label: item.label,
+                value: item.value,
+                kind: item.kind,
+              },
+            ]),
+        ),
       },
       job: job
         ? {
