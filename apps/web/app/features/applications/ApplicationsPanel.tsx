@@ -98,14 +98,28 @@ export function ApplicationsPanel({
   s,
   onOpenApplication,
   onFindJob,
+  onStartAiApply,
+  aiApplyBusy,
 }: {
   s: AppState;
   onOpenApplication: (job: Job) => void;
   onFindJob: () => void;
+  onStartAiApply?: () => void | Promise<void>;
+  aiApplyBusy?: boolean;
 }) {
   const [hubStage, setHubStage] = useState<Stage | null>(null);
   const [stageFilter, setStageFilter] = useState<Stage | "All">("All");
   const [query, setQuery] = useState("");
+  const autoMode = s.settings.autoApplyMode || "off";
+  const today = new Date().toISOString().slice(0, 10);
+  const usedToday =
+    s.settings.autoApplyCountDate === today
+      ? s.settings.autoApplyCountToday || 0
+      : 0;
+  const dailyCap = Math.min(
+    10,
+    Math.max(1, s.settings.autoApplyDailyCap || s.settings.dailyTarget || 10),
+  );
 
   const rows: Row[] = useMemo(() => {
     return s.applications
@@ -173,12 +187,31 @@ export function ApplicationsPanel({
           title="From first click to offer."
           description="Pick a stage to see those applications — then filter and open any role."
           action={
-            <Button secondary onClick={onFindJob}>
-              <Plus size={15} />
-              Find a job
-            </Button>
+            <>
+              {autoMode !== "off" && onStartAiApply && (
+                <Button onClick={() => void onStartAiApply()} disabled={aiApplyBusy}>
+                  <Sparkles size={15} />
+                  {aiApplyBusy
+                    ? "Building queue…"
+                    : autoMode === "autonomous"
+                      ? "Start AI apply"
+                      : "Start AI assist"}
+                </Button>
+              )}
+              <Button secondary onClick={onFindJob}>
+                <Plus size={15} />
+                Find a job
+              </Button>
+            </>
           }
         />
+        {autoMode !== "off" && (
+          <p className="fine-print" style={{ marginTop: -8 }}>
+            AI apply is <strong>{autoMode}</strong> · {usedToday}/{dailyCap}{" "}
+            used today · min score {s.settings.autoApplyMinScore ?? 70}. Configure
+            under Settings.
+          </p>
+        )}
         <div className="app-hub-grid" role="list">
           {APPLICATION_HUB_STAGES.map((stage) => {
             const meta = HUB_META[stage];
@@ -280,26 +313,43 @@ export function ApplicationsPanel({
               {applyReady.length === 1 ? "" : "s"} ready
             </strong>
             <p>
-              {nextApply.title} · {nextApply.company}. Click Apply, submit, then
-              Next.
+              {nextApply.title} · {nextApply.company}.{" "}
+              {autoMode === "autonomous"
+                ? "AI will fill and submit when the form is complete."
+                : autoMode === "assist"
+                  ? "AI fills; you submit; it opens the next job."
+                  : "Click Apply, submit, then Next."}
             </p>
           </div>
-          <a
-            className="app-job-card-apply"
-            href={nextApply.url}
-            target="_blank"
-            rel="noopener noreferrer"
-            {...applyLinkDataAttrs(nextApply)}
-            onClick={() =>
-              handoffApplyToExtension({
-                ...nextApply,
-                autoFill: true,
-                queue: applyQueueFrom(applyReady, nextApply.url),
-              })
-            }
-          >
-            <ExternalLink size={12} aria-hidden="true" /> Apply next
-          </a>
+          <div className="app-apply-queue-actions">
+            {autoMode !== "off" && onStartAiApply && (
+              <Button
+                small
+                onClick={() => void onStartAiApply()}
+                disabled={aiApplyBusy}
+              >
+                <Sparkles size={12} />
+                {autoMode === "autonomous" ? "AI apply" : "AI assist"}
+              </Button>
+            )}
+            <a
+              className="app-job-card-apply"
+              href={nextApply.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              {...applyLinkDataAttrs(nextApply)}
+              onClick={() =>
+                handoffApplyToExtension({
+                  ...nextApply,
+                  autoFill: true,
+                  autoApplyMode: autoMode === "off" ? "off" : autoMode,
+                  queue: applyQueueFrom(applyReady, nextApply.url),
+                })
+              }
+            >
+              <ExternalLink size={12} aria-hidden="true" /> Apply next
+            </a>
+          </div>
         </div>
       )}
       {listRows.length ? (

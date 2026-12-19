@@ -94,6 +94,11 @@ import {
   ApplicationsPanel,
 } from "../features/applications/ApplicationsPanel";
 import { ResumeStudio } from "../features/resumes/ResumeStudio";
+import {
+  handoffApplyToExtension,
+  isJobNesterExtensionInstalled,
+  type ApplyHandoff,
+} from "../extension-detect";
 const API = process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "";
 const DEMO = !API;
 const storageKey = "jobnester-demo-v1";
@@ -479,6 +484,63 @@ export default function Workspace({
           };
         }
         if (action === "studio.batch.status") return { batch: stateRef.current.studioBatch || null };
+        if (action === "autoApply.buildQueue") {
+          const state = stateRef.current;
+          const applyMode = state.settings.autoApplyMode || "off";
+          if (applyMode === "off") {
+            return {
+              ok: false,
+              error: "Turn on AI apply in Settings first.",
+              queue: [],
+            };
+          }
+          const modeId = data.modeId || state.modes[0]?.id || "fullstack";
+          const minScore = state.settings.autoApplyMinScore ?? 70;
+          const todayKey = new Date().toISOString().slice(0, 10);
+          const used =
+            state.settings.autoApplyCountDate === todayKey
+              ? state.settings.autoApplyCountToday || 0
+              : 0;
+          const cap = Math.min(
+            10,
+            Math.max(
+              1,
+              state.settings.autoApplyDailyCap || state.settings.dailyTarget || 10,
+            ),
+          );
+          const remaining = Math.max(0, cap - used);
+          type QueueRow = {
+            url: string;
+            draftId: string;
+            jobId: string;
+            title: string;
+            company: string;
+            score: number;
+          };
+          const ranked: QueueRow[] = [];
+          for (const app of state.applications) {
+            if (app.stage !== "Saved" || !app.studioDraftId || app.appliedAt)
+              continue;
+            const job = state.jobs.find((j) => j.id === app.jobId);
+            if (!job) continue;
+            const m = job.matches?.[modeId];
+            const score = m?.cvFit?.score ?? m?.score ?? 0;
+            if (score < minScore) continue;
+            ranked.push({
+              url: job.url,
+              draftId: app.studioDraftId,
+              jobId: job.id,
+              title: job.title,
+              company: job.company,
+              score,
+            });
+          }
+          ranked.sort((a, b) => b.score - a.score);
+          const queue = ranked
+            .slice(0, Math.min(remaining, data.limit || cap))
+            .map(({ score: _s, ...item }) => item);
+          return { ok: true, mode: applyMode, queue, used, cap, minScore };
+        }
         const next = demoAction(stateRef.current, action, data);
         stateRef.current = next;
         localStorage.setItem(storageKey, JSON.stringify(next));
@@ -1045,6 +1107,45 @@ export default function Workspace({
               onOpenApplication={(job) => {
                 setSelected(job);
                 setModal("application");
+              }}
+              aiApplyBusy={busy}
+              onStartAiApply={async () => {
+                const applyMode = s.settings.autoApplyMode || "off";
+                if (applyMode === "off") {
+                  notify("Turn on AI apply under Settings first.");
+                  return;
+                }
+                if (!isJobNesterExtensionInstalled()) {
+                  notify(
+                    "Install/reload the JobNester Chrome extension, then try again.",
+                  );
+                  return;
+                }
+                const res = await act("autoApply.buildQueue", {
+                  modeId: mode,
+                  limit:
+                    s.settings.autoApplyDailyCap || s.settings.dailyTarget,
+                });
+                if (!res?.ok || !res.queue?.length) {
+                  notify(
+                    res?.error ||
+                      "No Saved jobs with resumes meet your AI apply score/cap.",
+                  );
+                  return;
+                }
+                const [first, ...rest] = res.queue as ApplyHandoff[];
+                handoffApplyToExtension({
+                  ...first,
+                  autoFill: true,
+                  autoApplyMode: applyMode,
+                  queue: rest,
+                });
+                window.open(first.url, "_blank", "noopener,noreferrer");
+                notify(
+                  applyMode === "autonomous"
+                    ? `AI apply started · ${res.queue.length} job${res.queue.length === 1 ? "" : "s"} queued.`
+                    : `AI assist started · ${res.queue.length} job${res.queue.length === 1 ? "" : "s"} queued.`,
+                );
               }}
             />
           )}
@@ -1872,8 +1973,9 @@ function ProfileForm({
         )}
       </div>
       <p className="fine-print">
-        Learned from apply forms you fill (visa, agreements, custom questions).
-        Reused on the next application. Voluntary EEO answers are never stored.
+        Indexed reply bank for autofill — including voluntary self-ID
+        (Gender, Hispanic/Latino, etc.), visa, and custom questions. Saved
+        locally in the extension and on your profile for fast lookup.
       </p>
       {(p.answerMemory?.length || 0) === 0 ? (
         <p className="fine-print">
@@ -2488,6 +2590,82 @@ function SettingsPanel({
               />
               Enable daily scheduled scans
             </label>
+            <div className="section-heading">
+              <h3>AI apply</h3>
+            </div>
+            <p className="fine-print">
+              Assist fills forms and advances after you submit. Autonomous also
+              clicks Submit when every required field is filled — captchas and
+              leftover questions still pause for you. Default is off.
+            </p>
+            <div className="form-grid">
+              <Field label="Mode">
+                <select
+                  value={settings.autoApplyMode || "off"}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      autoApplyMode: e.target.value as
+                        | "off"
+                        | "assist"
+                        | "autonomous",
+                    })
+                  }
+                >
+                  <option value="off">Off (manual only)</option>
+                  <option value="assist">Assist — fill &amp; advance</option>
+                  <option value="autonomous">
+                    Autonomous — fill &amp; submit when ready
+                  </option>
+                </select>
+              </Field>
+              <Field
+                label="Minimum match score"
+                hint="Only queue Saved jobs at or above this CV fit."
+              >
+                <input
+                  type="number"
+                  min="0"
+                  max="100"
+                  value={settings.autoApplyMinScore ?? 70}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      autoApplyMinScore: +e.target.value,
+                    })
+                  }
+                />
+              </Field>
+              <Field
+                label="Daily AI apply cap"
+                hint="Counts autonomous/assist applications marked Applied today."
+              >
+                <select
+                  value={Math.min(
+                    10,
+                    Math.max(1, settings.autoApplyDailyCap || settings.dailyTarget || 10),
+                  )}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      autoApplyDailyCap: +e.target.value,
+                    })
+                  }
+                >
+                  {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
+                    <option key={n} value={n}>
+                      {n} / day
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            </div>
+            {(settings.autoApplyMode || "off") === "autonomous" && (
+              <p className="fine-print">
+                You are responsible for applications submitted in autonomous
+                mode. Review ATS terms for each employer.
+              </p>
+            )}
             <Button type="submit" small disabled={busy}>
               Save preferences
             </Button>

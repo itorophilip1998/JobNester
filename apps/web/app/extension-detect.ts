@@ -13,6 +13,8 @@ export type ApplyHandoff = {
   title?: string | null;
   company?: string | null;
   autoFill?: boolean;
+  /** assist = fill + wait for you; autonomous = fill + submit when complete */
+  autoApplyMode?: "off" | "assist" | "autonomous";
   queue?: ApplyHandoff[];
 };
 
@@ -34,6 +36,7 @@ export function handoffApplyToExtension(payload: ApplyHandoff) {
       title: payload.title || null,
       company: payload.company || null,
       autoFill,
+      autoApplyMode: payload.autoApplyMode || "off",
       queue: Array.isArray(payload.queue) ? payload.queue : [],
     },
     "*",
