@@ -1,0 +1,81 @@
+name: Deploy production
+
+on:
+  push:
+    branches: [production]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure SSH
+        env:
+          SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
+          HOST: ${{ secrets.HETZNER_HOST }}
+          DEPLOY_USER: ${{ secrets.HETZNER_USER }}
+        run: |
+          set -euo pipefail
+          test -n "$SSH_KEY" || { echo "Missing secret HETZNER_SSH_KEY"; exit 1; }
+          test -n "$HOST" || { echo "Missing secret HETZNER_HOST"; exit 1; }
+          test -n "$DEPLOY_USER" || { echo "Missing secret HETZNER_USER"; exit 1; }
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -T 15 -H "$HOST" >> ~/.ssh/known_hosts
+          echo "DEPLOY_SSH=$DEPLOY_USER@$HOST" >> "$GITHUB_ENV"
+          echo "SSH_OPTS=-i $HOME/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" >> "$GITHUB_ENV"
+
+      - name: Sync code (preserve server env)
+        env:
+          DEPLOY_PATH: ${{ secrets.HETZNER_DEPLOY_PATH }}
+        run: |
+          set -euo pipefail
+          DEST="${DEPLOY_PATH:-/opt/jobnester}"
+          rsync -az --delete \
+            -e "ssh $SSH_OPTS" \
+            --exclude '.git/' \
+            --exclude '.env' \
+            --exclude '.env.local' \
+            --exclude 'apps/web/.env.local' \
+            --exclude 'node_modules/' \
+            --exclude '.next/' \
+            --exclude 'dist/' \
+            --exclude '.turbo/' \
+            --exclude '.venv/' \
+            --exclude '__pycache__/' \
+            --exclude '.DS_Store' \
+            --exclude '.vscode/' \
+            --exclude 'backup/' \
+            --exclude 'Backup/' \
+            --exclude 'playwright-report/' \
+            --exclude 'test-results/' \
+            ./ "${DEPLOY_SSH}:${DEST}/"
+
+      - name: Build and restart Compose
+        env:
+          DEPLOY_PATH: ${{ secrets.HETZNER_DEPLOY_PATH }}
+        run: |
+          set -euo pipefail
+          DEST="${DEPLOY_PATH:-/opt/jobnester}"
+          ssh $SSH_OPTS "$DEPLOY_SSH" \
+            "DEPLOY_DIR=${DEST} bash ${DEST}/scripts/deploy-remote.sh"
+
+      - name: Verify public HTTPS health
+        env:
+          HOST: ${{ secrets.HETZNER_HOST }}
+        run: |
+          set -euo pipefail
+          curl --retry 20 --retry-delay 3 --retry-all-errors --fail --silent --show-error \
+            "https://${HOST}/api/health"
