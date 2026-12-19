@@ -589,7 +589,7 @@ export function structuredFromPlainText(text: string): StructuredResume {
     lines: [],
   };
   const heading =
-    /^(SUMMARY|SKILLS|EXPERIENCE|EDUCATION|PROJECTS|CERTIFICATIONS|COVER LETTER|PROFESSIONAL SUMMARY|WORK EXPERIENCE|TECHNICAL SKILLS)$/i;
+    /^(SUMMARY|SKILLS|EXPERIENCE|EDUCATION|PROJECTS|CERTIFICATIONS|COVER LETTER|PROFESSIONAL SUMMARY|CAREER PROFILE|CAREER SUMMARY|AREAS OF EXPERTISE|PROFESSIONAL EXPERIENCE|WORK EXPERIENCE|TECHNICAL SKILLS|KEY PROJECTS|ADDITIONAL TRAINING|PROFESSIONAL DEVELOPMENT)$/i;
   for (let i = 1; i < lines.length; i++) {
     const raw = lines[i] ?? "";
     if (heading.test(raw.trim())) {
@@ -1205,6 +1205,119 @@ export function canonicalUrl(raw: string): string {
   u.searchParams.sort();
   return u.toString().replace(/\/$/, "");
 }
+
+/**
+ * Stable identity tokens for a job URL so listing and apply pages can match
+ * even when hosts/paths differ (e.g. jobs.dropbox.com/listing/8443107 vs
+ * dropbox.jobs/en/jobs/apply/?id=8443107).
+ */
+export function jobUrlIdentityKeys(raw: string): string[] {
+  try {
+    const u = new URL(raw.trim());
+    const host = u.hostname.replace(/^www\./i, "").toLowerCase();
+    const path = u.pathname.replace(/\/+$/, "") || "/";
+    const keys = new Set<string>();
+    const addNum = (value: string | undefined | null) => {
+      const id = String(value || "").trim();
+      if (/^\d{5,}$/.test(id)) keys.add(`num:${id}`);
+    };
+
+    for (const [key, value] of u.searchParams.entries()) {
+      if (/^(id|job_?id|gh_jid|jid|lid|requisition_?id)$/i.test(key)) {
+        addNum(value);
+        if (value.trim()) keys.add(`qid:${key.toLowerCase()}:${value.trim()}`);
+      }
+    }
+
+    const patterns = [
+      /\/jobs\/(\d{5,})(?:\/|$)/i,
+      /\/listing\/(\d{5,})(?:\/|$)/i,
+      /\/job\/(\d{5,})(?:\/|$)/i,
+      /\/positions?\/(\d{5,})(?:\/|$)/i,
+      /\/postings?\/([a-f0-9-]{8,})(?:\/|$)/i,
+    ];
+    for (const pattern of patterns) {
+      const match = path.match(pattern);
+      if (match?.[1]) {
+        if (/^\d+$/.test(match[1])) addNum(match[1]);
+        else keys.add(`slug:${match[1].toLowerCase()}`);
+      }
+    }
+
+    // Brand root so dropbox.jobs and jobs.dropbox.com can share numeric ids safely.
+    const parts = host.split(".").filter(Boolean);
+    const root =
+      parts.length >= 2
+        ? parts[parts.length - 2] === "co" && parts.length >= 3
+          ? parts[parts.length - 3]
+          : parts[parts.length - 2]
+        : host;
+    if (root) keys.add(`root:${root}`);
+    keys.add(`path:${host}${path.toLowerCase()}`);
+    return [...keys];
+  } catch {
+    return [];
+  }
+}
+
+/** True when two URLs likely refer to the same job posting / apply form. */
+export function urlsReferToSameJob(a: string, b: string): boolean {
+  if (!a?.trim() || !b?.trim()) return false;
+  try {
+    const na = canonicalUrl(a);
+    const nb = canonicalUrl(b);
+    if (na === nb) return true;
+  } catch {
+    /* fall through */
+  }
+
+  const ka = jobUrlIdentityKeys(a);
+  const kb = jobUrlIdentityKeys(b);
+  if (!ka.length || !kb.length) return false;
+
+  const setB = new Set(kb);
+  const sharedNums = ka.filter((k) => k.startsWith("num:") && setB.has(k));
+  if (sharedNums.length) {
+    const rootA = ka.find((k) => k.startsWith("root:"));
+    const rootB = kb.find((k) => k.startsWith("root:"));
+    // Same brand root, or either side is a known ATS host — numeric id is enough.
+    if (rootA && rootB && rootA === rootB) return true;
+    const hosts = [a, b].map((raw) => {
+      try {
+        return new URL(raw).hostname.replace(/^www\./i, "").toLowerCase();
+      } catch {
+        return "";
+      }
+    });
+    if (
+      hosts.some((h) =>
+        /greenhouse\.io|lever\.co|ashbyhq\.com|workday\.com|myworkdayjobs\.com|smartrecruiters\.com|icims\.com|jobvite\.com/i.test(
+          h,
+        ),
+      )
+    )
+      return true;
+    // Among personal saved jobs, shared long numeric ids are unique enough.
+    return sharedNums.some((k) => Number(k.slice(4)) >= 10000);
+  }
+
+  const sharedSlug = ka.find((k) => k.startsWith("slug:") && setB.has(k));
+  if (sharedSlug) return true;
+
+  try {
+    const ua = new URL(a);
+    const ub = new URL(b);
+    const ha = ua.hostname.replace(/^www\./i, "").toLowerCase();
+    const hb = ub.hostname.replace(/^www\./i, "").toLowerCase();
+    if (ha !== hb) return false;
+    const pa = ua.pathname.replace(/\/+$/, "");
+    const pb = ub.pathname.replace(/\/+$/, "");
+    return pa === pb || pa.startsWith(pb) || pb.startsWith(pa);
+  } catch {
+    return false;
+  }
+}
+
 export function fingerprint(
   j: Pick<Job, "company" | "title" | "location">,
 ): string {

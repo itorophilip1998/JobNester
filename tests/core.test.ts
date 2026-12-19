@@ -7,6 +7,8 @@ import {
   matchAll,
   composeResume,
   canonicalUrl,
+  jobUrlIdentityKeys,
+  urlsReferToSameJob,
   fingerprint,
   applyTransition,
   rankDiscoverJobs,
@@ -474,6 +476,30 @@ test("structured resume helpers preserve sections and bold terms", () => {
   );
   assert.match(plainTextFromStructured(bolded), /Mathematics/);
 });
+test("job URL identity matches Dropbox listing to apply form", () => {
+  const listing =
+    "https://jobs.dropbox.com/listing/8443107?gh_jid=8443107";
+  const apply =
+    "https://www.dropbox.jobs/en/jobs/apply/?id=8443107#cv-fields";
+  assert.ok(jobUrlIdentityKeys(listing).includes("num:8443107"));
+  assert.ok(jobUrlIdentityKeys(apply).includes("num:8443107"));
+  assert.equal(urlsReferToSameJob(listing, apply), true);
+  assert.equal(
+    urlsReferToSameJob(
+      listing,
+      "https://www.dropbox.jobs/en/jobs/apply/?id=9999999",
+    ),
+    false,
+  );
+  assert.equal(
+    urlsReferToSameJob(
+      "https://job-boards.greenhouse.io/gitlab/jobs/1234567",
+      "https://boards.greenhouse.io/gitlab/jobs/1234567",
+    ),
+    true,
+  );
+});
+
 test("PDF resume layout removes imported page labels and preserves list numbering and emphasis", () => {
   const doc = structuredFromPlainText(
     "Ada Lovelace | Engineer 1\nAda Lovelace\nEngineering Lead\nPROFESSIONAL EXPERIENCE\n" +
