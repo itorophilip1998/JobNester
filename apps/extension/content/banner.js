@@ -1,4 +1,5 @@
 (() => {
+  if (window !== window.top) return;
   if (window.__JOBNESTER_BANNER) return;
   window.__JOBNESTER_BANNER = true;
 
@@ -162,7 +163,7 @@
             <button type="button" data-jn="regen" ${hasDraft ? "" : "disabled"} style="border:0;border-radius:8px;padding:7px 10px;font-size:12px;font-weight:650;cursor:pointer;background:#ebe5db;color:#1c1917;opacity:${hasDraft ? 1 : 0.5}">Revamp ATS</button>
           </div>
           <label style="display:block;margin-top:8px">Cover letter
-            <textarea data-jn="cover" rows="2" style="width:100%;margin-top:4px;border:1px solid #d9d2c8;border-radius:8px;padding:6px;font:inherit;box-sizing:border-box">${escapeHtml(currentInfo?.application?.coverLetter || "")}</textarea>
+            <textarea data-jn="cover" rows="2" style="width:100%;margin-top:4px;border:1px solid #d9d2c8;border-radius:8px;padding:6px;font:inherit;box-sizing:border-box">${escapeHtml(currentInfo?.coverLetter || currentInfo?.application?.coverLetter || "")}</textarea>
           </label>
           <label style="display:block;margin-top:8px">Resume note
             <input data-jn="note" type="text" placeholder="e.g. Emphasize React + distributed systems" style="width:100%;margin-top:4px;border:1px solid #d9d2c8;border-radius:8px;padding:6px;font:inherit;box-sizing:border-box" />
@@ -249,6 +250,8 @@
             type: "MARK_APPLIED",
             tabUrl: location.href,
             confidence: "manual",
+            jobId: currentInfo?.job?.id || currentInfo?.jobId || null,
+            applicationId: currentInfo?.application?.id || null,
           });
           if (!res?.ok) throw new Error(res?.error || "Could not mark Applied");
           currentNext = res.next || currentNext;
