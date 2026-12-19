@@ -1,0 +1,718 @@
+import { getConfig, webOriginVariants } from "./config.js";
+
+/** In-memory only — never persist resume PDFs. */
+const session = {
+  token: null,
+  tokenAt: 0,
+  pdfCache: new Map(),
+  /** @type {null | { url: string, draftId?: string|null, jobId?: string|null, title?: string|null, company?: string|null, autoFill?: boolean, queue?: any[], at: number }} */
+  pendingApply: null,
+  /** tabId -> last autofill payload summary */
+  tabInfo: new Map(),
+};
+
+const TOKEN_TTL_MS = 50_000;
+const PENDING_TTL_MS = 15 * 60_000;
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  handleMessage(message, sender)
+    .then(sendResponse)
+    .catch((err) =>
+      sendResponse({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+  return true;
+});
+
+chrome.runtime.onMessageExternal.addListener((message, _sender, sendResponse) => {
+  if (message?.type === "PING") {
+    sendResponse({
+      ok: true,
+      installed: true,
+      version: chrome.runtime.getManifest().version,
+    });
+    return false;
+  }
+  if (message?.type === "PENDING_APPLY") {
+    handleMessage(message, _sender)
+      .then(sendResponse)
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    return true;
+  }
+  return false;
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  session.tabInfo.delete(tabId);
+});
+
+async function handleMessage(message, sender) {
+  switch (message?.type) {
+    case "CACHE_TOKEN":
+      if (message.token) {
+        session.token = message.token;
+        session.tokenAt = Date.now();
+      }
+      return { ok: true };
+    case "PENDING_APPLY":
+      return setPendingApply(message);
+    case "GET_PENDING_APPLY":
+      return {
+        ok: true,
+        pending: getFreshPending(),
+        tabInfo: sender?.tab?.id
+          ? session.tabInfo.get(sender.tab.id) || null
+          : null,
+      };
+    case "GET_STATUS":
+      return getStatus();
+    case "FETCH_AUTOFILL":
+      return fetchAutofill(message.url, message.draftId);
+    case "FETCH_PDF":
+      return fetchPdf(message.draftId, message.pdfUrl);
+    case "DOWNLOAD_PDF":
+      return downloadPdfForUi(message.draftId, message.pdfUrl, message.fileName);
+    case "API_ACTION":
+      return apiAction(message.action, message.data);
+    case "FILL_ACTIVE_TAB":
+      return fillActiveTab(
+        message.payload,
+        message.pdfBase64,
+        message.fileName,
+        message.tabId,
+      );
+    case "APPLY_PAGE_READY":
+      return onApplyPageReady(message.url, sender?.tab);
+    case "BANNER_FILL":
+      return bannerFill(sender?.tab, message.overrides || {});
+    case "BANNER_DOWNLOAD":
+      return bannerDownload(sender?.tab);
+    case "BANNER_REGENERATE":
+      return bannerRegenerate(sender?.tab, message.note || "");
+    case "MARK_APPLIED":
+      return markApplied(sender?.tab, message);
+    case "SAVE_ANSWERS":
+      return saveAnswers(sender?.tab, message);
+    case "OPEN_NEXT_APPLY":
+      return openNextApply(sender?.tab);
+    case "CLEAR_PDF_CACHE":
+      session.pdfCache.clear();
+      return { ok: true };
+    case "OPEN_WEB": {
+      const { webOrigin } = await getConfig();
+      const path = message.path || "/";
+      await chrome.tabs.create({ url: `${webOrigin}${path}` });
+      return { ok: true };
+    }
+    default:
+      return { ok: false, error: "Unknown message" };
+  }
+}
+
+function getFreshPending() {
+  if (!session.pendingApply) return null;
+  if (Date.now() - session.pendingApply.at > PENDING_TTL_MS) {
+    session.pendingApply = null;
+    return null;
+  }
+  return session.pendingApply;
+}
+
+async function setPendingApply(message) {
+  const queue = Array.isArray(message.queue)
+    ? message.queue
+        .filter((item) => item?.url)
+        .map((item) => ({
+          url: String(item.url),
+          draftId: item.draftId || null,
+          jobId: item.jobId || null,
+          title: item.title || null,
+          company: item.company || null,
+        }))
+    : session.pendingApply?.queue || [];
+  session.pendingApply = {
+    url: String(message.url || ""),
+    draftId: message.draftId || null,
+    jobId: message.jobId || null,
+    title: message.title || null,
+    company: message.company || null,
+    autoFill: message.autoFill !== false && !!message.draftId,
+    queue,
+    at: Date.now(),
+  };
+  await chrome.storage.session.set({ pendingApply: session.pendingApply });
+  if (session.pendingApply.draftId) {
+    void fetchPdf(session.pendingApply.draftId).catch(() => {});
+  }
+  return { ok: true, pending: session.pendingApply };
+}
+
+function peekNextApply() {
+  const pending = getFreshPending();
+  return pending?.queue?.[0] || null;
+}
+
+async function getStatus() {
+  const cfg = await getConfig();
+  const token = await ensureToken();
+  return {
+    ok: true,
+    signedIn: !!token,
+    webOrigin: cfg.webOrigin,
+    apiOrigin: cfg.apiOrigin,
+    extensionId: chrome.runtime.id,
+    extensionOrigin: `chrome-extension://${chrome.runtime.id}`,
+    pending: getFreshPending(),
+    next: peekNextApply(),
+  };
+}
+
+async function ensureToken(force = false) {
+  if (!force && session.token && Date.now() - session.tokenAt < TOKEN_TTL_MS)
+    return session.token;
+  const { webOrigin } = await getConfig();
+  const patterns = webOriginVariants(webOrigin).flatMap((origin) => [
+    `${origin}/*`,
+  ]);
+  const tabs = await chrome.tabs.query({ url: patterns });
+  for (const tab of tabs) {
+    if (!tab.id) continue;
+    try {
+      let res = await chrome.tabs.sendMessage(tab.id, {
+        type: "GET_CLERK_TOKEN",
+      });
+      if (!res?.token) {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files: ["bridge.js"],
+        });
+        res = await chrome.tabs.sendMessage(tab.id, {
+          type: "GET_CLERK_TOKEN",
+        });
+      }
+      if (res?.token) {
+        session.token = res.token;
+        session.tokenAt = Date.now();
+        return session.token;
+      }
+    } catch {
+      /* tab may not have bridge yet */
+    }
+  }
+  if (!force && session.token && Date.now() - session.tokenAt < TOKEN_TTL_MS)
+    return session.token;
+  return null;
+}
+
+async function apiFetch(path, init = {}, retried = false) {
+  const { apiOrigin, webOrigin } = await getConfig();
+  const token = await ensureToken(retried);
+  if (!token) {
+    const err = new Error(
+      `Open JobNester at ${webOrigin}, sign in, then try again.`,
+    );
+    err.code = "SIGNED_OUT";
+    throw err;
+  }
+  const headers = new Headers(init.headers || {});
+  headers.set("Authorization", `Bearer ${token}`);
+  if (init.body && !headers.has("Content-Type"))
+    headers.set("Content-Type", "application/json");
+  const res = await fetch(`${apiOrigin}${path}`, {
+    ...init,
+    headers,
+    credentials: "omit",
+  });
+  if (res.status === 403) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(
+      body.message && body.message !== "Request origin is not allowed."
+        ? body.message
+        : `API blocked this extension origin. Add chrome-extension://${chrome.runtime.id} to EXTENSION_ORIGINS and restart the API.`,
+    );
+  }
+  if (res.status === 401) {
+    session.token = null;
+    session.tokenAt = 0;
+    if (!retried) {
+      const fresh = await ensureToken(true);
+      if (fresh) return apiFetch(path, init, true);
+    }
+    throw Object.assign(
+      new Error(
+        `Session expired. Open ${webOrigin}, sign in, keep that tab open, then try again.`,
+      ),
+      { code: "SIGNED_OUT" },
+    );
+  }
+  return res;
+}
+
+async function fetchAutofill(url, draftId) {
+  const params = new URLSearchParams();
+  if (url) params.set("url", url);
+  if (draftId) params.set("draftId", draftId);
+  const res = await apiFetch(`/api/extension/autofill?${params}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(
+      data.message && data.message !== "Internal server error"
+        ? data.message
+        : "Could not load the tailored resume from JobNester. Restart the API and try Apply again.",
+    );
+  }
+  return { ok: true, data };
+}
+
+async function fetchPdf(draftId, pdfUrl) {
+  if (session.pdfCache.has(draftId)) {
+    return { ok: true, base64: session.pdfCache.get(draftId), cached: true };
+  }
+  const path = pdfUrl?.startsWith("http")
+    ? pdfUrl.replace(/^https?:\/\/[^/]+/, "")
+    : `/api/studio/drafts/${draftId}/download?format=pdf`;
+  const res = await apiFetch(path);
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.message || "Could not download resume PDF.");
+  }
+  const buffer = await res.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++)
+    binary += String.fromCharCode(bytes[i]);
+  const base64 = btoa(binary);
+  session.pdfCache.set(draftId, base64);
+  if (session.pdfCache.size > 4) {
+    const first = session.pdfCache.keys().next().value;
+    session.pdfCache.delete(first);
+  }
+  return { ok: true, base64, cached: false };
+}
+
+async function downloadPdfForUi(draftId, pdfUrl, fileName) {
+  const pdf = await fetchPdf(draftId, pdfUrl);
+  return {
+    ok: true,
+    base64: pdf.base64,
+    fileName: fileName || "resume.pdf",
+  };
+}
+
+async function apiAction(action, data) {
+  const res = await apiFetch(`/api/actions/${action}`, {
+    method: "POST",
+    body: JSON.stringify(data || {}),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.message || `Action ${action} failed.`);
+  if (body?.draft?.id) session.pdfCache.delete(body.draft.id);
+  if (data?.draftId) session.pdfCache.delete(data.draftId);
+  return { ok: true, data: body };
+}
+
+function urlsLooselyMatch(a, b) {
+  if (!a || !b) return false;
+  try {
+    const ua = new URL(a);
+    const ub = new URL(b);
+    const ha = ua.hostname.replace(/^www\./, "");
+    const hb = ub.hostname.replace(/^www\./, "");
+    if (ha !== hb) return false;
+    const pa = ua.pathname.replace(/\/$/, "");
+    const pb = ub.pathname.replace(/\/$/, "");
+    return pa === pb || pa.startsWith(pb) || pb.startsWith(pa);
+  } catch {
+    return a.includes(b) || b.includes(a);
+  }
+}
+
+async function resolveAutofillForUrl(url, tabId) {
+  const pending = getFreshPending();
+  let draftId = null;
+  if (pending && urlsLooselyMatch(pending.url, url)) {
+    draftId = pending.draftId || null;
+  } else if (pending && !url) {
+    draftId = pending.draftId || null;
+  }
+
+  const res = await fetchAutofill(url, draftId);
+  const data = res.data;
+  // Prefer pending draft when API returned multiple.
+  if (
+    pending?.draftId &&
+    data?.drafts?.some((d) => d.draftId === pending.draftId) &&
+    data.draft?.draftId !== pending.draftId
+  ) {
+    const preferred = await fetchAutofill(url, pending.draftId);
+    Object.assign(data, preferred.data);
+  }
+
+  if (tabId != null) {
+    session.tabInfo.set(tabId, data);
+    try {
+      await chrome.action.setBadgeText({ tabId, text: data?.draft ? "JN" : "" });
+      await chrome.action.setBadgeBackgroundColor({
+        tabId,
+        color: "#0f5c4c",
+      });
+      const title = data?.job
+        ? `${data.job.title} · ${data.job.company}`
+        : "JobNester Apply";
+      await chrome.action.setTitle({
+        tabId,
+        title: data?.draft
+          ? `JobNester: ${data.draft.name || "resume"} ready`
+          : title,
+      });
+    } catch {
+      /* ignore badge errors on restricted tabs */
+    }
+  }
+  return data;
+}
+
+async function ensureContentScripts(tabId) {
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    files: [
+      "content/shared.js",
+      "content/adapters.js",
+      "content/generic.js",
+      "content/main.js",
+      "content/banner.js",
+      "content/submit-watch.js",
+    ],
+  });
+}
+
+async function onApplyPageReady(url, tab) {
+  if (!tab?.id) return { ok: false, showBanner: false };
+  try {
+    const token = await ensureToken();
+    if (!token) {
+      return {
+        ok: true,
+        showBanner: true,
+        info: {
+          title: "Sign in to JobNester",
+          company: "",
+          draft: null,
+        },
+      };
+    }
+    const data = await resolveAutofillForUrl(url || tab.url, tab.id);
+    const pending = getFreshPending();
+    const fromJobNester =
+      !!pending && urlsLooselyMatch(pending.url, url || tab.url);
+    if (data?.draft?.draftId) {
+      void fetchPdf(data.draft.draftId, data.draft.pdfUrl).catch(() => {});
+    }
+    return {
+      ok: true,
+      showBanner: !!(data?.draft || fromJobNester || data?.job),
+      info: data,
+      fromJobNester,
+      autoFill: !!(fromJobNester && pending?.autoFill && data?.draft?.draftId),
+      next: peekNextApply(),
+    };
+  } catch (err) {
+    return {
+      ok: true,
+      showBanner: true,
+      info: {
+        title: "Could not load resume",
+        company: err instanceof Error ? err.message : String(err),
+        draft: null,
+      },
+    };
+  }
+}
+
+async function getTabAutofill(tab) {
+  if (!tab?.id) throw new Error("No apply tab.");
+  const cached = session.tabInfo.get(tab.id);
+  if (cached?.draft?.draftId) return cached;
+  return resolveAutofillForUrl(tab.url, tab.id);
+}
+
+function buildFillPayload(data, overrides = {}) {
+  const profile = {
+    ...(data.profile || {}),
+    name: overrides.name || data.profile?.name || "",
+    contactEmail: overrides.contactEmail || data.profile?.contactEmail || "",
+    phone: overrides.phone || data.profile?.phone || "",
+  };
+  const parts = String(profile.name || "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  profile.firstName = parts[0] || profile.firstName || "";
+  profile.lastName = parts.slice(1).join(" ") || profile.lastName || "";
+  return {
+    profile,
+    job: data.job,
+    application: data.application,
+    draft: data.draft,
+    overrides: {
+      contactEmail: overrides.contactEmail || profile.contactEmail,
+      phone: overrides.phone || profile.phone,
+      coverLetter:
+        overrides.coverLetter || data.application?.coverLetter || "",
+    },
+  };
+}
+
+async function fillActiveTab(payload, pdfBase64, fileName, tabId) {
+  let id = tabId;
+  if (!id) {
+    const [tab] = await chrome.tabs.query({
+      active: true,
+      currentWindow: true,
+    });
+    id = tab?.id;
+  }
+  if (!id) throw new Error("No active tab.");
+  try {
+    await ensureContentScripts(id);
+  } catch {
+    throw new Error(
+      "Cannot run on this page. Grant host access for this site, or open a Greenhouse / Lever / Ashby apply form.",
+    );
+  }
+  const result = await chrome.tabs.sendMessage(id, {
+    type: "AUTOFILL",
+    payload,
+    pdfBase64: pdfBase64 || null,
+    fileName: fileName || "resume.pdf",
+  });
+  return { ok: true, result };
+}
+
+async function bannerFill(tab, overrides) {
+  const data = await getTabAutofill(tab);
+  if (!data?.draft?.draftId) throw new Error("No matched Studio draft.");
+  const pdf = await fetchPdf(data.draft.draftId, data.draft.pdfUrl);
+  const payload = buildFillPayload(data, overrides);
+  const fill = await fillActiveTab(
+    payload,
+    pdf.base64,
+    `${String(data.draft.name || "resume").replace(/[^\w.-]+/g, "_")}.pdf`,
+    tab.id,
+  );
+  return { ok: true, result: fill.result };
+}
+
+async function bannerDownload(tab) {
+  const data = await getTabAutofill(tab);
+  if (!data?.draft?.draftId) throw new Error("No matched Studio draft.");
+  const pdf = await fetchPdf(data.draft.draftId, data.draft.pdfUrl);
+  return {
+    ok: true,
+    base64: pdf.base64,
+    fileName: `${String(data.draft.name || "resume").replace(/[^\w.-]+/g, "_")}.pdf`,
+    pdfUrl: data.draft.pdfUrl,
+  };
+}
+
+async function bannerRegenerate(tab, note) {
+  const data = await getTabAutofill(tab);
+  if (!data?.draft?.draftId) throw new Error("No matched Studio draft.");
+  const message = note?.trim()
+    ? `Update this tailored resume for the job description. ${note.trim()} Do not invent employers, titles, or dates. Keep structure.`
+    : "Regenerate this tailored resume for the job description. Strengthen ATS keyword coverage in skills and recent experience without inventing employers, titles, or dates. Keep the same overall structure.";
+  await apiAction("studio.editChat", {
+    draftId: data.draft.draftId,
+    message,
+  });
+  session.pdfCache.delete(data.draft.draftId);
+  const refreshed = await resolveAutofillForUrl(tab.url, tab.id);
+  return { ok: true, info: refreshed };
+}
+
+async function captureAndSaveAnswers(tab, company) {
+  if (!tab?.id) return { ok: false, saved: 0 };
+  try {
+    await ensureContentScripts(tab.id);
+    const captured = await chrome.tabs.sendMessage(tab.id, {
+      type: "CAPTURE_ANSWERS",
+      company: company || "",
+    });
+    const answers = captured?.answers || [];
+    if (!answers.length) return { ok: true, saved: 0 };
+    const res = await apiAction("extension.saveAnswers", {
+      answers,
+      company: company || "",
+    });
+    const data = tab.id ? session.tabInfo.get(tab.id) : null;
+    if (data?.profile && res.data?.answerMemory) {
+      session.tabInfo.set(tab.id, {
+        ...data,
+        profile: {
+          ...data.profile,
+          answerMemory: res.data.answerMemory,
+        },
+      });
+    }
+    return { ok: true, saved: res.data?.saved || answers.length };
+  } catch {
+    return { ok: false, saved: 0 };
+  }
+}
+
+async function saveAnswers(tab, message = {}) {
+  const company =
+    message.company ||
+    (tab?.id && session.tabInfo.get(tab.id)?.job?.company) ||
+    "";
+  if (Array.isArray(message.answers) && message.answers.length) {
+    const res = await apiAction("extension.saveAnswers", {
+      answers: message.answers,
+      company,
+    });
+    const data = tab?.id ? session.tabInfo.get(tab.id) : null;
+    if (data?.profile && res.data?.answerMemory) {
+      session.tabInfo.set(tab.id, {
+        ...data,
+        profile: {
+          ...data.profile,
+          answerMemory: res.data.answerMemory,
+        },
+      });
+    }
+    return { ok: true, saved: res.data?.saved || message.answers.length };
+  }
+  return captureAndSaveAnswers(tab, company);
+}
+
+async function markApplied(tab, message = {}) {
+  const url = message.tabUrl || tab?.url;
+  const data =
+    (tab?.id && session.tabInfo.get(tab.id)) ||
+    (await resolveAutofillForUrl(url, tab?.id));
+  const applicationId = data?.application?.id || message.applicationId || null;
+  const jobId = data?.job?.id || message.jobId || null;
+  if (!applicationId && !jobId) {
+    throw new Error(
+      "Save this job in JobNester first, then mark it Applied.",
+    );
+  }
+  await captureAndSaveAnswers(tab, data?.job?.company || message.company || "");
+  const confidence = message.confidence || "manual";
+  const note =
+    confidence === "certain"
+      ? "Marked Applied after confirmation page / successful submit signal"
+      : confidence === "likely"
+        ? "Marked Applied after submit/apply click (user confirmed)"
+        : "Marked Applied from JobNester extension";
+  const res = await apiAction("extension.markApplied", {
+    applicationId: applicationId || undefined,
+    jobId: jobId || undefined,
+    draftId: data?.draft?.draftId || undefined,
+    note,
+  });
+  const body = res.data || {};
+  if (tab?.id && data) {
+    session.tabInfo.set(tab.id, {
+      ...data,
+      application: {
+        ...(data.application || {}),
+        id: body.applicationId || applicationId,
+        stage: "Applied",
+      },
+    });
+    try {
+      await chrome.tabs.sendMessage(tab.id, { type: "APPLIED_MARKED" });
+    } catch {
+      /* page may have navigated */
+    }
+  }
+  const next = peekNextApply();
+  if (tab?.id) {
+    try {
+      await chrome.tabs.sendMessage(tab.id, {
+        type: "APPLY_STATUS",
+        status: "applied",
+        next,
+      });
+    } catch {
+      /* page may have navigated */
+    }
+  }
+  try {
+    const { webOrigin } = await getConfig();
+    const patterns = webOriginVariants(webOrigin).flatMap((origin) => [
+      `${origin}/*`,
+    ]);
+    const webTabs = await chrome.tabs.query({ url: patterns });
+    for (const webTab of webTabs) {
+      if (!webTab.id) continue;
+      try {
+        await chrome.tabs.sendMessage(webTab.id, {
+          type: "APPLICATION_MARKED_APPLIED",
+          jobId: jobId || body.jobId || null,
+          applicationId: body.applicationId || applicationId,
+          url,
+        });
+      } catch {
+        /* JobNester tab may not have bridge yet */
+      }
+    }
+  } catch {
+    /* ignore web notify failures */
+  }
+  return {
+    ok: true,
+    alreadyApplied: !!body.alreadyApplied,
+    applicationId: body.applicationId,
+    stage: body.stage || "Applied",
+    next,
+  };
+}
+
+async function openNextApply(tab) {
+  const next = peekNextApply();
+  if (!next?.url) throw new Error("No next job ready in the apply queue.");
+  const remaining = (getFreshPending()?.queue || []).slice(1);
+  await setPendingApply({
+    ...next,
+    autoFill: true,
+    queue: remaining,
+  });
+  let target = tab;
+  if (!target?.id) {
+    const [active] = await chrome.tabs.query({
+      active: true,
+      currentWindow: true,
+    });
+    target = active;
+  }
+  if (target?.id) await chrome.tabs.update(target.id, { url: next.url });
+  else await chrome.tabs.create({ url: next.url });
+  return { ok: true, next, remaining: remaining.length };
+}
+
+// Restore pending apply after service worker restarts.
+chrome.storage.session.get("pendingApply").then((stored) => {
+  if (stored?.pendingApply?.url) {
+    session.pendingApply = { ...stored.pendingApply, at: Date.now() };
+  }
+});
+
+chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
+  if (info.status !== "complete" || !tab?.url) return;
+  const pending = getFreshPending();
+  if (!pending || !urlsLooselyMatch(pending.url, tab.url)) return;
+  try {
+    await ensureContentScripts(tabId);
+  } catch {
+    /* host permission may be missing until Fill */
+  }
+});
