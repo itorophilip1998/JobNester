@@ -37,6 +37,7 @@ import {
   fingerprint,
   emptyState,
   tailorStudioResumeForJob,
+  ensureAtsCoverage,
   type Profile,
   type Settings,
   type CareerMode,
@@ -622,6 +623,14 @@ async function generateStudioBatchDraft(
     job,
     suggested,
   );
+  const covered = ensureAtsCoverage(
+    tailored.structured,
+    jdText,
+    tailored.boldTerms,
+  );
+  const resume = covered.changed
+    ? { ...tailored, ...covered }
+    : tailored;
   await db.$transaction(async (tx) => {
     const complete = await tx.studioBatchItem.updateMany({
       where: { id: itemId, revision, status: "running" },
@@ -642,9 +651,9 @@ async function generateStudioBatchDraft(
         name: `${job.company} · ${job.title}`,
         jdUrl: job.url,
         jdText: job.description,
-        boldTerms: json(tailored.boldTerms),
-        plainText: tailored.plainText,
-        structuredJson: json(tailored.structured),
+        boldTerms: json(resume.boldTerms),
+        plainText: resume.plainText,
+        structuredJson: json(resume.structured),
       },
     });
     await tx.studioBatchItem.update({
