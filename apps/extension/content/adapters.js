@@ -6,6 +6,7 @@
     const names = JN.splitName(p);
     const cover =
       payload.overrides?.coverLetter ||
+      payload.coverLetter ||
       payload.application?.coverLetter ||
       "";
     return {
@@ -88,6 +89,7 @@
           "#phone",
         ],
         location: [
+          "#candidate-location",
           'input[name="job_application[location]"]',
           'input[autocomplete="address-level2"]',
           'input[name*="location" i]',
@@ -147,8 +149,13 @@
       }
       const combos = await JN.fillKnownComboboxes(payload);
       result.filled.push(...combos);
+      result.filled.push(...(await JN.fillKnownTextFields(payload)));
       const remembered = await JN.fillFromMemory(payload);
       result.filled.push(...remembered);
+      await JN.wait(320);
+      result.filled.push(...(await JN.fillKnownComboboxes(payload)));
+      result.filled.push(...(await JN.fillKnownTextFields(payload)));
+      result.filled.push(...(await JN.fillFromMemory(payload)));
       if (await fillCoverLetter(v.coverLetter)) {
         if (!result.filled.includes("coverLetter")) result.filled.push("coverLetter");
       }
@@ -223,8 +230,13 @@
       }
       const combos = await JN.fillKnownComboboxes(payload);
       result.filled.push(...combos);
+      result.filled.push(...(await JN.fillKnownTextFields(payload)));
       const remembered = await JN.fillFromMemory(payload);
       result.filled.push(...remembered);
+      await JN.wait(320);
+      result.filled.push(...(await JN.fillKnownComboboxes(payload)));
+      result.filled.push(...(await JN.fillKnownTextFields(payload)));
+      result.filled.push(...(await JN.fillFromMemory(payload)));
       const upload = JN.uploadResume(payload.pdfBase64, payload.fileName);
       return { adapter: "lever", ...result, upload };
     },
@@ -308,8 +320,13 @@
       }
       const combos = await JN.fillKnownComboboxes(payload);
       result.filled.push(...combos);
+      result.filled.push(...(await JN.fillKnownTextFields(payload)));
       const remembered = await JN.fillFromMemory(payload);
       result.filled.push(...remembered);
+      await JN.wait(320);
+      result.filled.push(...(await JN.fillKnownComboboxes(payload)));
+      result.filled.push(...(await JN.fillKnownTextFields(payload)));
+      result.filled.push(...(await JN.fillFromMemory(payload)));
       const upload = JN.uploadResume(payload.pdfBase64, payload.fileName);
       return { adapter: "ashby", ...result, upload };
     },

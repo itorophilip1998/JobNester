@@ -16,6 +16,8 @@ import {
   enqueueStudioBatch,
   studioBatchQueueKey,
 } from "../../api/src/modules/workspace/studio-batches.js";
+import { refitJobFromResume } from "../../api/src/modules/workspace/job-fit.js";
+import { hydrateDiscoverJobs } from "./original-posting.js";
 import {
   redisConnection,
   required,
@@ -86,7 +88,10 @@ async function scan(taskId: string) {
       Math.round((i / sources.length) * 90),
     );
     try {
-      const raw = await collect(source as unknown as Source);
+      const raw = await collect(source as unknown as Source, {
+        keywords: settings.discoveryTitle || "",
+        workplace: settings.discoveryWorkplace || "",
+      });
       const candidates = raw
         .map((r) => normalizePosting(source as unknown as Source, r, ms))
         .filter((j): j is Job => !!j);
@@ -96,9 +101,12 @@ async function scan(taskId: string) {
         settings.dailyTarget - collected,
         candidates.length,
       );
-      const selected = Array.from(
-        { length: count },
-        (_, n) => candidates[(cursor + n) % candidates.length],
+      const selected = await hydrateDiscoverJobs(
+        Array.from(
+          { length: count },
+          (_, n) => candidates[(cursor + n) % candidates.length],
+        ),
+        ms,
       );
       for (const posting of selected) {
         const provider = `${source.provider}:${source.board}`;
@@ -304,6 +312,17 @@ async function resume(taskId: string, data: any, attempt: number) {
       evidenceIds: json(content.evidenceIds),
     },
   });
+  try {
+    await refitJobFromResume({
+      jobId: record.id,
+      cvText: content.content,
+      profile: p,
+      modes: owner.modes as unknown as CareerMode[],
+      useAi,
+    });
+  } catch {
+    /* resume is saved even if fit scoring is unavailable */
+  }
   return `CV and cover letter created using ${content.method} verified evidence. Review before use.`;
 }
 async function compose(taskId: string, data: any, attempt: number) {
@@ -631,6 +650,17 @@ async function generateStudioBatchDraft(
   const resume = covered.changed
     ? { ...tailored, ...covered }
     : tailored;
+  try {
+    await refitJobFromResume({
+      jobId: item.jobId,
+      cvText: resume.plainText,
+      profile: owner.profile as unknown as Profile,
+      modes: owner.modes as unknown as CareerMode[],
+      useAi,
+    });
+  } catch {
+    /* keep the generated resume even if fit scoring is unavailable */
+  }
   await db.$transaction(async (tx) => {
     const complete = await tx.studioBatchItem.updateMany({
       where: { id: itemId, revision, status: "running" },
@@ -643,7 +673,15 @@ async function generateStudioBatchDraft(
     const batchItemKey = studioBatchQueueKey({ id: itemId, revision });
     const draft = await tx.studioDraft.upsert({
       where: { batchItemKey },
-      update: {},
+      update: {
+        jobId: item.jobId,
+        name: `${job.company} · ${job.title}`,
+        jdUrl: job.url,
+        jdText: job.description,
+        boldTerms: json(resume.boldTerms),
+        plainText: resume.plainText,
+        structuredJson: json(resume.structured),
+      },
       create: {
         batchItemKey,
         jobId: item.jobId,

@@ -305,6 +305,11 @@ function ApplicationForm({
         </div>
       </form>
       {app.appliedAt && (
+        <p className="muted">
+          Applied {new Date(app.appliedAt).toLocaleString()}
+        </p>
+      )}
+      {app.appliedAt && (
         <div className="reapply-box">
           <label className="checkbox">
             <input
