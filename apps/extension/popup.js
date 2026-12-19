@@ -150,12 +150,16 @@ function populateFromAutofill(data, meta = {}) {
   ui.editName.value = p.name || "";
   ui.editEmail.value = p.contactEmail || "";
   ui.editPhone.value = p.phone || "";
-  ui.editCover.value = data.application?.coverLetter || "";
+  ui.editCover.value =
+    data.coverLetter || data.application?.coverLetter || "";
 }
 
 async function load() {
   clearError();
-  const status = await send("GET_STATUS");
+  ui.statusPill.textContent = "Connecting…";
+  ui.statusPill.className = "pill muted";
+  let status = await send("GET_STATUS");
+  if (!status?.signedIn) status = await send("GET_STATUS");
   state.status = status;
   if (ui.nextBtn) {
     if (status?.next?.url) ui.nextBtn.classList.remove("hidden");
@@ -169,7 +173,7 @@ async function load() {
     : "No active tab.";
 
   if (!status?.signedIn) {
-    ui.statusPill.textContent = "Signed out";
+    ui.statusPill.textContent = "Sign in once";
     ui.statusPill.className = "pill warn";
     ui.signedOut.classList.remove("hidden");
     ui.main.classList.add("hidden");
@@ -182,25 +186,26 @@ async function load() {
   ui.main.classList.remove("hidden");
 
   if (!state.tabUrl || state.tabUrl.startsWith("chrome://")) {
-    showError("Open a job apply page first (from a JobNester apply link).");
+    showError("Open a job apply page first, then open this extension.");
     return;
   }
 
+  ui.jobMeta.textContent = "Matching this apply page and preparing a tailored resume…";
   const pending = status.pending;
-  const draftId =
-    pending && urlsLooselyMatch(pending.url, state.tabUrl)
-      ? pending.draftId
-      : null;
+  const draftId = pending?.draftId || null;
+  const jobId = pending?.jobId || null;
 
   const res = await send("FETCH_AUTOFILL", {
     url: state.tabUrl,
     draftId: draftId || undefined,
+    jobId: jobId || undefined,
   });
   if (!res?.ok) {
     showError(res?.error || "Could not load autofill payload.");
     return;
   }
   populateFromAutofill(res.data, { fromPending: !!draftId || !!res.data?.draft });
+  if (res.data?.draft?.draftId) await onFill();
 }
 
 function jobUrlIdentityKeys(raw) {
@@ -213,16 +218,26 @@ function jobUrlIdentityKeys(raw) {
       const id = String(value || "").trim();
       if (/^\d{5,}$/.test(id)) keys.add(`num:${id}`);
     };
+    const greenhouse = /(?:^|\.)greenhouse\.io$/i.test(host);
     for (const [key, value] of u.searchParams.entries()) {
-      if (/^(id|job_?id|gh_jid|jid|lid|requisition_?id)$/i.test(key)) addNum(value);
+      if (
+        /^(id|job_?id|gh_jid|jid|lid|requisition_?id)$/i.test(key) ||
+        (greenhouse && /^token$/i.test(key))
+      )
+        addNum(value);
+      if (/^jr_id$/i.test(key) && String(value || "").trim())
+        keys.add(`slug:${String(value).trim().toLowerCase()}`);
     }
     for (const pattern of [
       /\/jobs\/(\d{5,})(?:\/|$)/i,
       /\/listing\/(\d{5,})(?:\/|$)/i,
       /\/job\/(\d{5,})(?:\/|$)/i,
+      /\/jobs\/info\/([a-z0-9]{8,})(?:\/|$)/i,
     ]) {
       const match = path.match(pattern);
-      if (match?.[1]) addNum(match[1]);
+      if (!match?.[1]) continue;
+      if (/^\d+$/.test(match[1])) addNum(match[1]);
+      else keys.add(`slug:${match[1].toLowerCase()}`);
     }
     const parts = host.split(".").filter(Boolean);
     const root =
@@ -247,7 +262,17 @@ function urlsLooselyMatch(a, b) {
     const hb = ub.hostname.replace(/^www\./i, "").toLowerCase();
     const pa = ua.pathname.replace(/\/+$/, "");
     const pb = ub.pathname.replace(/\/+$/, "");
-    if (ha === hb && (pa === pb || pa.startsWith(pb) || pb.startsWith(pa)))
+    const idsA = jobUrlIdentityKeys(a).filter(
+      (k) => k.startsWith("num:") || k.startsWith("slug:"),
+    );
+    const idsB = jobUrlIdentityKeys(b).filter(
+      (k) => k.startsWith("num:") || k.startsWith("slug:"),
+    );
+    if (
+      ha === hb &&
+      (pa === pb || pa.startsWith(pb) || pb.startsWith(pa)) &&
+      !(idsA.length && idsB.length)
+    )
       return true;
   } catch {
     /* fall through */
@@ -255,6 +280,7 @@ function urlsLooselyMatch(a, b) {
   const ka = jobUrlIdentityKeys(a);
   const kb = jobUrlIdentityKeys(b);
   const setB = new Set(kb);
+  if (ka.some((k) => k.startsWith("slug:") && setB.has(k))) return true;
   const shared = ka.filter((k) => k.startsWith("num:") && setB.has(k));
   if (!shared.length) return false;
   const rootA = ka.find((k) => k.startsWith("root:"));
@@ -434,7 +460,7 @@ async function onMarkApplied() {
       tabUrl: state.tabUrl,
       confidence: "manual",
       applicationId: state.autofill?.application?.id,
-      jobId: state.autofill?.job?.id,
+      jobId: state.autofill?.job?.id || state.status?.pending?.jobId,
     });
     if (!res?.ok) throw new Error(res?.error || "Could not mark Applied");
     ui.result.classList.remove("hidden");

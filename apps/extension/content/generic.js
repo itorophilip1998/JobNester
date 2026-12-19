@@ -57,9 +57,10 @@
       field: "portfolio",
       min: 5,
       test: (t, el) =>
-        /portfolio|personal.?site|website|homepage/i.test(t) ||
-        el.type === "url" ||
-        el.autocomplete === "url",
+        (/portfolio|personal.?site|website|homepage/i.test(t) ||
+          el.type === "url" ||
+          el.autocomplete === "url") &&
+        !/github/i.test(t),
     },
     {
       field: "github",
@@ -70,7 +71,8 @@
       field: "location",
       min: 5,
       test: (t, el) =>
-        /city|location|where.?do.?you.?live|address.?city/i.test(t) ||
+        (/\bcity\b|\blocation\b|where.?do.?you.?live|address.?city/i.test(t) &&
+          !/ethnicity|race/i.test(t)) ||
         el.autocomplete === "address-level2",
     },
     {
@@ -99,6 +101,7 @@
       github: p.githubUrl || "",
       coverLetter:
         payload.overrides?.coverLetter ||
+        payload.coverLetter ||
         payload.application?.coverLetter ||
         "",
       preferredName: p.preferredName || names.first || names.full,
@@ -151,8 +154,13 @@
 
     const combos = await JN.fillKnownComboboxes(payload);
     filled.push(...combos);
+    filled.push(...(await JN.fillKnownTextFields(payload)));
     const remembered = await JN.fillFromMemory(payload);
     filled.push(...remembered);
+    await JN.wait(320);
+    filled.push(...(await JN.fillKnownComboboxes(payload)));
+    filled.push(...(await JN.fillKnownTextFields(payload)));
+    filled.push(...(await JN.fillFromMemory(payload)));
 
     const upload = options.skipUpload
       ? options.upload || { uploaded: false, reason: "handled" }

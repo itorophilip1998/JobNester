@@ -3,7 +3,28 @@
   const EXT = "jobnester-bridge";
   const pending = new Map();
 
+  function extensionAlive() {
+    try {
+      return Boolean(globalThis.chrome?.runtime?.id);
+    } catch {
+      return false;
+    }
+  }
+
+  function sendToExtension(message) {
+    if (!extensionAlive()) return;
+    try {
+      const pendingSend = chrome.runtime.sendMessage(message);
+      if (pendingSend && typeof pendingSend.catch === "function") {
+        pendingSend.catch(() => {});
+      }
+    } catch {
+      /* The JobNester tab can keep an old bridge after the extension reloads. */
+    }
+  }
+
   function inject() {
+    if (!extensionAlive()) return;
     if (document.documentElement.dataset.jobnesterBridgeInjected) return;
     document.documentElement.dataset.jobnesterBridgeInjected = "1";
     const script = document.createElement("script");
@@ -14,6 +35,7 @@
   }
 
   function markInstalled() {
+    if (!extensionAlive()) return;
     document.documentElement.dataset.jobnesterExtension = "1";
     document.documentElement.dataset.jobnesterExtensionId = chrome.runtime.id;
   }
@@ -33,7 +55,7 @@
 
     // Web app announces an apply handoff before the ATS tab opens.
     if (data.source === "jobnester-web" && data.type === "PENDING_APPLY") {
-      chrome.runtime.sendMessage({
+      sendToExtension({
         type: "PENDING_APPLY",
         url: data.url,
         draftId: data.draftId || null,
@@ -47,7 +69,7 @@
     }
   });
 
-  function requestToken(timeoutMs = 4000) {
+  function requestToken(timeoutMs = 10000) {
     inject();
     const requestId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     return new Promise((resolve) => {
@@ -65,7 +87,7 @@
 
   function handoffFromAnchor(a) {
     if (!a?.href) return;
-    chrome.runtime.sendMessage({
+    sendToExtension({
       type: "PENDING_APPLY",
       url: a.href,
       draftId: a.getAttribute("data-jn-draft") || null,
@@ -80,12 +102,14 @@
   document.addEventListener(
     "click",
     (event) => {
-      const a = event.target?.closest?.("a[data-jn-apply='1']");
+      const a = event.target?.closest?.("a[data-jn-apply='1'], a[data-jn-job]");
       if (!a) return;
       handoffFromAnchor(a);
     },
     true,
   );
+
+  if (!extensionAlive()) return;
 
   markInstalled();
   inject();
@@ -113,7 +137,7 @@
       requestToken().then((result) => {
         sendResponse(result);
         if (result.token) {
-          chrome.runtime.sendMessage({
+          sendToExtension({
             type: "CACHE_TOKEN",
             token: result.token,
             signedIn: result.signedIn,
@@ -127,7 +151,7 @@
 
   requestToken().then((result) => {
     if (result.token) {
-      chrome.runtime.sendMessage({
+      sendToExtension({
         type: "CACHE_TOKEN",
         token: result.token,
         signedIn: result.signedIn,

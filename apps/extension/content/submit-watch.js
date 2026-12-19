@@ -50,6 +50,42 @@
     }
   }
 
+  function looksLikeSuccessPage() {
+    if (looksLikeSuccessUrl(location.href)) return true;
+    const submitStillVisible = [
+      ...document.querySelectorAll("button, input[type='submit']"),
+    ].some((el) =>
+      /submit application|submit my application/i.test(
+        `${el.innerText || ""} ${el.value || ""}`,
+      ),
+    );
+    if (submitStillVisible) return false;
+    const text = (document.body?.innerText || "").slice(0, 4000);
+    return /thank you for applying|application (has been )?submitted|we have received your application|thanks for applying/i.test(
+      text,
+    );
+  }
+
+  async function markAppliedNow(confidence) {
+    if (markedThisPage) return;
+    try {
+      const pending = await chrome.runtime.sendMessage({
+        type: "GET_PENDING_APPLY",
+      });
+      const info = pending?.tabInfo || {};
+      const res = await chrome.runtime.sendMessage({
+        type: "MARK_APPLIED",
+        tabUrl: location.href,
+        confidence,
+        jobId: info?.job?.id || pending?.pending?.jobId || null,
+        applicationId: info?.application?.id || null,
+      });
+      if (res?.ok) markedThisPage = true;
+    } catch {
+      /* confirmation can retry from the prompt */
+    }
+  }
+
   function ensureConfirm() {
     let el = document.getElementById(CONFIRM_ID);
     if (el) return el;
@@ -124,10 +160,16 @@
       const status = el.querySelector("[data-jn-applied-status]");
       if (status) status.textContent = "Updating JobNester…";
       try {
+        const pending = await chrome.runtime.sendMessage({
+          type: "GET_PENDING_APPLY",
+        });
+        const info = pending?.tabInfo || {};
         const res = await chrome.runtime.sendMessage({
           type: "MARK_APPLIED",
           tabUrl: location.href,
           confidence,
+          jobId: info?.job?.id || pending?.pending?.jobId || null,
+          applicationId: info?.application?.id || null,
         });
         if (!res?.ok) throw new Error(res?.error || "Could not mark Applied");
         markedThisPage = true;
@@ -195,17 +237,22 @@
   document.addEventListener("change", rememberAnswersDebounced, true);
   document.addEventListener("blur", rememberAnswersDebounced, true);
 
-  // Thank-you / confirmation URLs are higher confidence.
-  if (looksLikeSuccessUrl(location.href)) {
-    setTimeout(() => showConfirm({ confidence: "certain" }), 500);
+  // Thank-you / confirmation pages are saved as Applied so manual submits count.
+  if (looksLikeSuccessPage()) {
+    setTimeout(() => {
+      void markAppliedNow("certain");
+      showConfirm({ confidence: "certain" });
+    }, 500);
   }
 
   let lastHref = location.href;
   const mo = new MutationObserver(() => {
-    if (location.href === lastHref) return;
-    lastHref = location.href;
-    if (looksLikeSuccessUrl(lastHref)) {
-      setTimeout(() => showConfirm({ confidence: "certain" }), 400);
+    if (location.href !== lastHref) lastHref = location.href;
+    if (!markedThisPage && looksLikeSuccessPage()) {
+      setTimeout(() => {
+        void markAppliedNow("certain");
+        showConfirm({ confidence: "certain" });
+      }, 400);
     }
   });
   mo.observe(document, { subtree: true, childList: true });
