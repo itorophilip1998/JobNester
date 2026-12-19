@@ -104,7 +104,7 @@ export interface Profile {
   contactEmail?: string;
   phone?: string;
   portfolioUrl?: string;
-  /** Saved ATS answers (visa, agreements, custom questions). EEO is never stored. */
+  /** Saved ATS answers (visa, agreements, custom questions, voluntary EEO self-ID). */
   answerMemory?: AnswerMemoryItem[];
 }
 export function canConfirmProfile(profile: Pick<Profile, "name" | "evidence">) {
@@ -1041,6 +1041,9 @@ export function scoreAtsFit(
     method: "keyword",
   };
 }
+/** How aggressively the AI apply loop runs in the Chrome extension. */
+export type AutoApplyMode = "off" | "assist" | "autonomous";
+
 export interface Settings {
   dailyTarget: number;
   scanTime: string;
@@ -1057,6 +1060,18 @@ export interface Settings {
   aiProvider?: AiProvider | string;
   aiModel?: string;
   masterResume?: MasterResume | null;
+  /**
+   * off = manual only; assist = AI fills + advances after you submit;
+   * autonomous = AI fills and clicks Submit when no fields remain (opt-in).
+   */
+  autoApplyMode?: AutoApplyMode;
+  /** Minimum match/cvFit score (0–100) to include a job in the AI apply queue. */
+  autoApplyMinScore?: number;
+  /** Max autonomous/assist applications per calendar day (UTC). */
+  autoApplyDailyCap?: number;
+  /** ISO date (YYYY-MM-DD) for the counter below. */
+  autoApplyCountDate?: string;
+  autoApplyCountToday?: number;
 }
 export interface Task {
   id: string;
@@ -1160,6 +1175,11 @@ export function emptyState(): AppState {
       aiProvider: "gemini",
       aiModel: "gemini-2.0-flash",
       masterResume: null,
+      autoApplyMode: "off",
+      autoApplyMinScore: 70,
+      autoApplyDailyCap: DISCOVER_STUDIO_BATCH_LIMIT,
+      autoApplyCountDate: "",
+      autoApplyCountToday: 0,
     },
     tasks: [],
     recruiters: [],
@@ -1192,9 +1212,9 @@ export function fingerprint(
 }
 
 const EEO_LABEL =
-  /gender|hispanic|latino|veteran|race|ethnicity|disability|eeo|sexual|pronoun|protected veteran/i;
+  /gender|hispanic|latino|veteran|race|ethnicity|disability|eeo|sexual|pronoun|protected veteran|self-identification|self identification/i;
 
-/** True when a question is voluntary EEO / protected-class and must not be stored. */
+/** True when a question is voluntary EEO / protected-class self-identification. */
 export function isEeoQuestionLabel(label: string) {
   return EEO_LABEL.test(label || "");
 }
@@ -1202,11 +1222,11 @@ export function isEeoQuestionLabel(label: string) {
 /**
  * Normalize an ATS question label into a reusable memory key.
  * Company-specific "previously worked at X" keys include the company slug.
+ * Voluntary EEO answers are stored under stable eeo_* keys for autofill reuse.
  */
 export function answerMemoryKey(label: string, company?: string) {
   const text = normalize(label || "");
   if (!text) return "";
-  if (isEeoQuestionLabel(label)) return "";
   if (/sponsor|visa/.test(text)) return "visa_sponsorship";
   if (/employment agreement|post employment|restriction/.test(text))
     return "employment_agreements";
@@ -1224,6 +1244,18 @@ export function answerMemoryKey(label: string, company?: string) {
     const slug = normalize(company || "").replace(/\s+/g, "_").slice(0, 40);
     return slug ? `previously_worked_${slug}` : "previously_worked";
   }
+  // Voluntary self-ID (Gender, Hispanic/Latino, race, veteran, disability, …)
+  if (/^gender$|gender identity|what is your gender|select.*gender/.test(text))
+    return "eeo_gender";
+  if (/hispanic|latino/.test(text)) return "eeo_hispanic_latino";
+  if (/race|ethnicity|racial/.test(text)) return "eeo_race_ethnicity";
+  if (/protected veteran|veteran status|^veteran$/.test(text))
+    return "eeo_veteran";
+  if (/disability|disabled/.test(text)) return "eeo_disability";
+  if (/pronoun/.test(text)) return "eeo_pronoun";
+  if (/sexual orientation/.test(text)) return "eeo_sexual_orientation";
+  if (isEeoQuestionLabel(label))
+    return `eeo_${text.replace(/\s+/g, "_").slice(0, 80)}`;
   return `q_${text.replace(/\s+/g, "_").slice(0, 80)}`;
 }
 
@@ -1234,12 +1266,11 @@ export function mergeAnswerMemory(
 ): AnswerMemoryItem[] {
   const map = new Map<string, AnswerMemoryItem>();
   for (const item of existing || []) {
-    if (!item?.key || !item.value || isEeoQuestionLabel(item.label)) continue;
+    if (!item?.key || !item.value) continue;
     map.set(item.key, item);
   }
   for (const item of incoming || []) {
     if (!item?.key || !String(item.value || "").trim()) continue;
-    if (isEeoQuestionLabel(item.label || "")) continue;
     map.set(item.key, {
       key: item.key,
       label: String(item.label || item.key).slice(0, 200),
@@ -1253,15 +1284,42 @@ export function mergeAnswerMemory(
     .slice(0, limit);
 }
 
+/** O(1) key → item index for autofill lookups. */
+export function indexAnswerMemory(
+  memory: AnswerMemoryItem[] | undefined,
+): Record<string, AnswerMemoryItem> {
+  const index: Record<string, AnswerMemoryItem> = {};
+  for (const item of memory || []) {
+    if (!item?.key || !item.value) continue;
+    index[item.key] = item;
+  }
+  return index;
+}
+
 export function answerMemoryLookup(
   memory: AnswerMemoryItem[] | undefined,
   label: string,
   company?: string,
+  index?: Record<string, AnswerMemoryItem>,
 ) {
-  if (!memory?.length) return "";
+  if (!memory?.length && !index) return "";
   const key = answerMemoryKey(label, company);
   if (!key) return "";
-  return memory.find((item) => item.key === key)?.value || "";
+  const byKey = index || indexAnswerMemory(memory);
+  const direct = byKey[key]?.value;
+  if (direct) return direct;
+  // Fuzzy: same canonical family without company suffix, or label substring hit.
+  const text = normalize(label || "");
+  if (!text) return "";
+  for (const item of Object.values(byKey)) {
+    if (item.key === key) return item.value;
+    if (item.key.startsWith(key + "_") || key.startsWith(item.key + "_"))
+      return item.value;
+    const lab = normalize(item.label || "");
+    if (lab && (lab.includes(text) || text.includes(lab)) && lab.length > 8)
+      return item.value;
+  }
+  return "";
 }
 export function matchJob(job: Job, profile: Profile, mode: CareerMode): Match {
   const text = normalize(
