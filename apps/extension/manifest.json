@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "JobNester Apply Autofill",
-  "version": "0.4.8",
+  "version": "0.4.9",
   "description": "Autofill Greenhouse, Lever, Ashby, and generic apply forms from your JobNester tailored resume. Opt-in AI autonomous submit available.",
   "icons": {
     "16": "icons/icon-16.png",
