@@ -1245,17 +1245,20 @@ export function answerMemoryKey(label: string, company?: string) {
     return slug ? `previously_worked_${slug}` : "previously_worked";
   }
   // Voluntary self-ID (Gender, Hispanic/Latino, race, veteran, disability, …)
-  if (/^gender$|gender identity|what is your gender|select.*gender/.test(text))
+  if (
+    /\bgender\b/.test(text) &&
+    !/hispanic|latino|race|ethnicity|veteran|disability/.test(text)
+  )
     return "eeo_gender";
   if (/hispanic|latino/.test(text)) return "eeo_hispanic_latino";
-  if (/race|ethnicity|racial/.test(text)) return "eeo_race_ethnicity";
-  if (/protected veteran|veteran status|^veteran$/.test(text))
+  if (/\brace\b|ethnicity|racial/.test(text)) return "eeo_race_ethnicity";
+  if (/protected veteran|veteran status|\bveteran\b/.test(text))
     return "eeo_veteran";
-  if (/disability|disabled/.test(text)) return "eeo_disability";
-  if (/pronoun/.test(text)) return "eeo_pronoun";
+  if (/\bdisability\b|\bdisabled\b/.test(text)) return "eeo_disability";
+  if (/\bpronoun/.test(text)) return "eeo_pronoun";
   if (/sexual orientation/.test(text)) return "eeo_sexual_orientation";
   if (isEeoQuestionLabel(label))
-    return `eeo_${text.replace(/\s+/g, "_").slice(0, 80)}`;
+    return `eeo_${text.replace(/\s+/g, "_").slice(0, 60)}`;
   return `q_${text.replace(/\s+/g, "_").slice(0, 80)}`;
 }
 
