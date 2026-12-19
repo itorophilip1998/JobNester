@@ -2,10 +2,29 @@ import {
   canonicalUrl,
   normalize,
   containsTerm,
+  isSearchProvider,
   type Job,
   type Source,
   type CareerMode,
 } from "@jobnester/core";
+import {
+  collectSearchBoard,
+  type CollectBoardResult,
+  type CollectQuery,
+} from "./aggregator-collect.js";
+/** Prefer the public job posting over an apply-form URL. */
+export function originalPostingUrl(raw: string) {
+  try {
+    const url = new URL(raw);
+    url.hash = "";
+    url.pathname = url.pathname
+      .replace(/\/application\/?$/i, "")
+      .replace(/\/apply\/?$/i, "");
+    return url.toString();
+  } catch {
+    return raw;
+  }
+}
 export function stripHtml(s: string) {
   return s
     .replace(/<script[\s\S]*?<\/script>/gi, "")
@@ -18,6 +37,9 @@ export function stripHtml(s: string) {
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
     .replace(/&nbsp;/g, " ")
+    .replace(/&rsquo;|&lsquo;/g, "'")
+    .replace(/&rdquo;|&ldquo;/g, '"')
+    .replace(/&ndash;|&mdash;/g, "-")
     .replace(/[ \t]+/g, " ")
     .replace(/\n\s*\n/g, "\n")
     .trim();
@@ -88,13 +110,16 @@ export function normalizePosting(
   raw: any,
   ms: CareerMode[],
   now = new Date().toISOString(),
+  opts: { requireModeMatch?: boolean } = {},
 ): Job | null {
   const title = String(raw.title || raw.text || "").slice(0, 200);
+  const requireModeMatch = opts.requireModeMatch !== false;
   if (
     !title ||
-    !/\b(?:engineer|developer|architect|devops|scientist|researcher)\b|full[- ]?stack/i.test(
-      title,
-    )
+    (requireModeMatch &&
+      !/\b(?:engineer|developer|architect|devops|scientist|researcher)\b|full[- ]?stack/i.test(
+        title,
+      ))
   )
     return null;
   const desc =
@@ -119,12 +144,23 @@ export function normalizePosting(
       raw.categories?.location ||
       "Not specified",
   );
-  const url = String(
-    raw.absolute_url || raw.applyUrl || raw.hostedUrl || raw.jobUrl || "",
+  const company = String(
+    raw.companyName || raw.company || source.company || "Unknown",
+  ).slice(0, 200);
+  const url = originalPostingUrl(
+    String(
+      raw.absolute_url ||
+        raw.hostedUrl ||
+        raw.jobUrl ||
+        raw.url ||
+        raw.applyUrl ||
+        "",
+    ),
   );
   if (!/^https:\/\//.test(url)) return null;
   const text = normalize(`${title} ${desc}`);
   if (
+    requireModeMatch &&
     !ms.some(
       (m) =>
         m.titles.some((t) => containsTerm(title, t)) ||
@@ -161,14 +197,25 @@ export function normalizePosting(
     salaryMin = Number(raw.salaryRange.min);
     salary = `$${Number(raw.salaryRange.min).toLocaleString("en-US")} – $${Number(raw.salaryRange.max || raw.salaryRange.min).toLocaleString("en-US")}`;
   } else if (typeof range === "string") salary = stripHtml(range).slice(0, 200);
+  else if (typeof raw.salary === "string" && raw.salary.trim())
+    salary = stripHtml(raw.salary).slice(0, 200);
   const technologies = [...new Set(ms.flatMap((m) => m.keywords))].filter((k) =>
     containsTerm(text, k),
   );
   let date = now;
   const rawDate =
-    raw.publishedAt || raw.createdAt || raw.first_published || raw.updated_at;
-  if (rawDate && !Number.isNaN(new Date(rawDate).getTime()))
-    date = new Date(rawDate).toISOString();
+    raw.publishedAt ||
+    raw.createdAt ||
+    raw.first_published ||
+    raw.updated_at ||
+    raw.dateOnIndeed;
+  if (rawDate != null && rawDate !== "") {
+    const parsed =
+      typeof rawDate === "number" || /^\d{11,}$/.test(String(rawDate))
+        ? new Date(Number(rawDate))
+        : new Date(rawDate);
+    if (!Number.isNaN(parsed.getTime())) date = parsed.toISOString();
+  }
   const commitment = String(
     raw.employmentType || raw.categories?.commitment || "Not specified",
   );
@@ -190,7 +237,7 @@ export function normalizePosting(
   const contactEmail = publishedEmails[0]?.toLowerCase() || null;
   return {
     id: "",
-    company: source.company,
+    company,
     title,
     location,
     remote: isRemote,
@@ -213,7 +260,12 @@ export function normalizePosting(
     matches: {},
   };
 }
-export async function collect(source: Source): Promise<any[]> {
+export async function collectBoard(
+  source: Source,
+  query?: CollectQuery,
+): Promise<CollectBoardResult> {
+  if (isSearchProvider(source.provider))
+    return collectSearchBoard(source, query);
   if (!/^[a-zA-Z0-9_-]{1,100}$/.test(source.board))
     throw Error("Invalid board identifier");
   const board = encodeURIComponent(source.board);
@@ -221,8 +273,10 @@ export async function collect(source: Source): Promise<any[]> {
     greenhouse: `https://boards-api.greenhouse.io/v1/boards/${board}/jobs?content=true`,
     lever: `https://api.lever.co/v0/postings/${board}?mode=json`,
     ashby: `https://api.ashbyhq.com/posting-api/job-board/${board}?includeCompensation=true`,
-  };
-  const r = await fetch(urls[source.provider], {
+  } as const;
+  const feed = urls[source.provider as keyof typeof urls];
+  if (!feed) throw Error("Unsupported source provider");
+  const r = await fetch(feed, {
     headers: {
       "User-Agent": "JobNester/0.1 (personal career manager)",
       Accept: "application/json",
@@ -251,7 +305,15 @@ export async function collect(source: Source): Promise<any[]> {
   const rows = Array.isArray(data) ? data : data.jobs;
   if (!Array.isArray(rows))
     throw Error("Source did not return a supported jobs feed");
-  return rows.slice(0, 10000);
+  const total = rows.length;
+  const limit = query?.limit && query.limit > 0 ? query.limit : 10000;
+  return { rows: rows.slice(0, Math.min(limit, 10000)), total };
+}
+export async function collect(
+  source: Source,
+  query?: CollectQuery,
+): Promise<any[]> {
+  return (await collectBoard(source, query)).rows;
 }
 export function descriptionSimilarity(a: string, b: string) {
   const words = (s: string) =>
