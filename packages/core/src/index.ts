@@ -81,6 +81,14 @@ export interface Evidence {
   start: string;
   end: string;
 }
+/** Stable answers learned from ATS forms for reuse on later applications. */
+export interface AnswerMemoryItem {
+  key: string;
+  label: string;
+  value: string;
+  kind: "text" | "yesno" | "select";
+  updatedAt: string;
+}
 export interface Profile {
   name: string;
   headline: string;
@@ -96,6 +104,8 @@ export interface Profile {
   contactEmail?: string;
   phone?: string;
   portfolioUrl?: string;
+  /** Saved ATS answers (visa, agreements, custom questions). EEO is never stored. */
+  answerMemory?: AnswerMemoryItem[];
 }
 export function canConfirmProfile(profile: Pick<Profile, "name" | "evidence">) {
   return (
@@ -971,6 +981,33 @@ export function weaveAtsKeywords(
   return { ...doc, sections };
 }
 
+/** Weave remaining JD keywords until coverage is at least 90% or nothing left to add. */
+export function ensureAtsCoverage(
+  structured: StructuredResume,
+  jdText: string,
+  extraKeywords: string[] = [],
+): {
+  structured: StructuredResume;
+  plainText: string;
+  atsFit: AtsFitResult;
+  changed: boolean;
+} {
+  let doc = structured;
+  let plainText = plainTextFromStructured(doc);
+  let atsFit = scoreAtsFit(plainText, jdText, extraKeywords);
+  let changed = false;
+  if (atsFit.score < 90 && atsFit.missing.length) {
+    doc = applyBoldTerms(
+      weaveAtsKeywords(doc, atsFit.missing),
+      extraKeywords,
+    );
+    plainText = plainTextFromStructured(doc);
+    atsFit = scoreAtsFit(plainText, jdText, extraKeywords);
+    changed = true;
+  }
+  return { structured: doc, plainText, atsFit, changed };
+}
+
 /** Keyword ATS fit of resume plain text against a JD. */
 export function scoreAtsFit(
   resumeText: string,
@@ -1152,6 +1189,79 @@ export function fingerprint(
   j: Pick<Job, "company" | "title" | "location">,
 ): string {
   return [j.company, j.title, j.location].map(normalize).join("|");
+}
+
+const EEO_LABEL =
+  /gender|hispanic|latino|veteran|race|ethnicity|disability|eeo|sexual|pronoun|protected veteran/i;
+
+/** True when a question is voluntary EEO / protected-class and must not be stored. */
+export function isEeoQuestionLabel(label: string) {
+  return EEO_LABEL.test(label || "");
+}
+
+/**
+ * Normalize an ATS question label into a reusable memory key.
+ * Company-specific "previously worked at X" keys include the company slug.
+ */
+export function answerMemoryKey(label: string, company?: string) {
+  const text = normalize(label || "");
+  if (!text) return "";
+  if (isEeoQuestionLabel(label)) return "";
+  if (/sponsor|visa/.test(text)) return "visa_sponsorship";
+  if (/employment agreement|post employment|restriction/.test(text))
+    return "employment_agreements";
+  if (/country of residence|current country|where do you (live|reside)/.test(text))
+    return "country_of_residence";
+  if (/located in the united kingdom|located in the uk|currently in the uk/.test(text))
+    return "located_uk";
+  if (/phone country|country code|^country$/.test(text)) return "phone_country";
+  if (/prefer|preferred name|name you.d prefer/.test(text)) return "preferred_name";
+  if (/gitlab username/.test(text)) return "gitlab_username";
+  if (/linkedin/.test(text)) return "linkedin";
+  if (/interview|accessib|adjustment|accommodation/.test(text))
+    return "interview_adjustments";
+  if (/previously worked|worked at or consulted|former employee/.test(text)) {
+    const slug = normalize(company || "").replace(/\s+/g, "_").slice(0, 40);
+    return slug ? `previously_worked_${slug}` : "previously_worked";
+  }
+  return `q_${text.replace(/\s+/g, "_").slice(0, 80)}`;
+}
+
+export function mergeAnswerMemory(
+  existing: AnswerMemoryItem[] | undefined,
+  incoming: AnswerMemoryItem[],
+  limit = 80,
+): AnswerMemoryItem[] {
+  const map = new Map<string, AnswerMemoryItem>();
+  for (const item of existing || []) {
+    if (!item?.key || !item.value || isEeoQuestionLabel(item.label)) continue;
+    map.set(item.key, item);
+  }
+  for (const item of incoming || []) {
+    if (!item?.key || !String(item.value || "").trim()) continue;
+    if (isEeoQuestionLabel(item.label || "")) continue;
+    map.set(item.key, {
+      key: item.key,
+      label: String(item.label || item.key).slice(0, 200),
+      value: String(item.value).trim().slice(0, 2000),
+      kind: item.kind === "yesno" || item.kind === "select" ? item.kind : "text",
+      updatedAt: item.updatedAt || new Date().toISOString(),
+    });
+  }
+  return [...map.values()]
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .slice(0, limit);
+}
+
+export function answerMemoryLookup(
+  memory: AnswerMemoryItem[] | undefined,
+  label: string,
+  company?: string,
+) {
+  if (!memory?.length) return "";
+  const key = answerMemoryKey(label, company);
+  if (!key) return "";
+  return memory.find((item) => item.key === key)?.value || "";
 }
 export function matchJob(job: Job, profile: Profile, mode: CareerMode): Match {
   const text = normalize(

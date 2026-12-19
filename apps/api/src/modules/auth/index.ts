@@ -1,7 +1,7 @@
 import "../../config/index.js";
 import { createClerkClient, verifyToken } from "@clerk/backend";
 import type { Request } from "express";
-import { webOrigin, ownerEmail } from "../../config/index.js";
+import { localWebOrigins, ownerEmail } from "../../config/index.js";
 import { db } from "../../common/prisma.js";
 
 export async function isOwner(req: Request) {
@@ -17,7 +17,7 @@ export async function isOwner(req: Request) {
     const claims = await verifyToken(token, {
       secretKey: process.env.CLERK_SECRET_KEY,
       jwtKey: process.env.CLERK_JWT_KEY,
-      authorizedParties: [webOrigin],
+      authorizedParties: localWebOrigins(),
     });
     if (!claims.sub) return false;
     const owner = await db.owner.findUnique({ where: { id: "owner" } });
