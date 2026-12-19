@@ -1,5 +1,5 @@
 "use client";
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   ExternalLink,
   Link2,
@@ -16,6 +16,66 @@ import {
   stages,
 } from "@jobnester/core";
 import { Button, Badge, Empty, Field } from "../../ui/primitives";
+import {
+  applyLinkDataAttrs,
+  handoffApplyToExtension,
+  isJobNesterExtensionInstalled,
+} from "../../extension-detect";
+
+function ExtensionApplyHint({
+  url,
+  draftId,
+  jobId,
+  title,
+  company,
+}: {
+  url: string;
+  draftId?: string | null;
+  jobId?: string;
+  title?: string;
+  company?: string;
+}) {
+  const [installed, setInstalled] = useState(false);
+  useEffect(() => {
+    const sync = () => setInstalled(isJobNesterExtensionInstalled());
+    sync();
+    const timer = window.setInterval(sync, 2000);
+    return () => window.clearInterval(timer);
+  }, []);
+  if (!installed) return null;
+  return (
+    <p className="muted" style={{ marginTop: 6, fontSize: 13 }}>
+      Apply with extension: open{" "}
+      <a
+        href={url}
+        target="_blank"
+        rel="noreferrer"
+        {...applyLinkDataAttrs({
+          url,
+          draftId,
+          jobId,
+          title,
+          company,
+          autoFill: !!draftId,
+        })}
+        onClick={() =>
+          handoffApplyToExtension({
+            url,
+            draftId,
+            jobId,
+            title,
+            company,
+            autoFill: !!draftId,
+          })
+        }
+      >
+        the apply page
+      </a>
+      . The extension fills your tailored resume immediately — review, submit,
+      then move to the next job. Never auto-submits.
+    </p>
+  );
+}
 
 function ApplicationForm({
   app,
@@ -118,10 +178,39 @@ function ApplicationForm({
           <div>
             <strong>Job link</strong>
             <p>
-              <a href={job.url} target="_blank" rel="noreferrer">
+              <a
+                href={job.url}
+                target="_blank"
+                rel="noreferrer"
+                {...applyLinkDataAttrs({
+                  url: job.url,
+                  draftId: app?.studioDraftId,
+                  jobId: job.id,
+                  title: job.title,
+                  company: job.company,
+                  autoFill: !!app?.studioDraftId,
+                })}
+                onClick={() =>
+                  handoffApplyToExtension({
+                    url: job.url,
+                    draftId: app?.studioDraftId,
+                    jobId: job.id,
+                    title: job.title,
+                    company: job.company,
+                    autoFill: !!app?.studioDraftId,
+                  })
+                }
+              >
                 {job.url}
               </a>
             </p>
+            <ExtensionApplyHint
+              url={job.url}
+              draftId={app?.studioDraftId}
+              jobId={job.id}
+              title={job.title}
+              company={job.company}
+            />
           </div>
         </div>
         <Field

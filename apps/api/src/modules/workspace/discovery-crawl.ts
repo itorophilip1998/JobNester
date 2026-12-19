@@ -11,6 +11,7 @@ import {
   type PostedWithin,
   type Profile,
   type Source,
+  type Stage,
   type WorkplaceType,
 } from "@jobnester/core";
 import {
@@ -18,7 +19,12 @@ import {
   normalizePosting,
 } from "../../../../worker/src/collectors.js";
 
-export type CrawlCandidate = Job & { crawlKey: string; alreadySaved: boolean };
+export type CrawlCandidate = Job & {
+  crawlKey: string;
+  alreadySaved: boolean;
+  stage?: Stage | null;
+  appliedAt?: string | null;
+};
 
 export async function crawlBoards(opts: {
   sources: Source[];
@@ -30,6 +36,9 @@ export async function crawlBoards(opts: {
   modeId: string;
   existingUrls: Set<string>;
   existingSourceKeys: Set<string>;
+  existingFingerprints?: Set<string>;
+  appliedUrls?: Set<string>;
+  appliedFingerprints?: Set<string>;
   perSourceLimit?: number;
   resultLimit?: number;
   prompt?: string;
@@ -63,15 +72,22 @@ export async function crawlBoards(opts: {
     }
   }
 
-  // Dedupe by URL / source record within this crawl batch.
+  // Dedupe by URL / source record / fingerprint within this crawl batch.
   const seen = new Set<string>();
+  const seenFingerprints = new Set<string>();
   const unique: Job[] = [];
   for (const job of cleaned) {
     const key = `${job.source}:${job.sourceId}|${job.url}`;
-    if (seen.has(key)) continue;
+    const fp = fingerprint(job);
+    if (seen.has(key) || seenFingerprints.has(fp)) continue;
     seen.add(key);
+    seenFingerprints.add(fp);
     unique.push(job);
   }
+
+  const appliedUrls = opts.appliedUrls || new Set<string>();
+  const appliedFingerprints = opts.appliedFingerprints || new Set<string>();
+  const existingFingerprints = opts.existingFingerprints || new Set<string>();
 
   const ranked = rankDiscoverJobs(
     unique.map((j, i) => ({
@@ -85,20 +101,29 @@ export async function crawlBoards(opts: {
       prompt: opts.prompt || "",
       keywords: opts.keywords || [],
       postedWithin: opts.postedWithin,
-      limit: resultLimit,
+      limit: Math.max(resultLimit * 2, resultLimit),
     },
   );
 
-  const jobs: CrawlCandidate[] = ranked.map((job) => {
+  const jobs: CrawlCandidate[] = [];
+  for (const job of ranked) {
     const crawlKey = `${job.source}:${job.sourceId}`;
-    return {
+    const fp = fingerprint(job);
+    const alreadyApplied =
+      appliedUrls.has(job.url) || appliedFingerprints.has(fp);
+    const alreadySaved =
+      alreadyApplied ||
+      opts.existingUrls.has(job.url) ||
+      opts.existingSourceKeys.has(crawlKey) ||
+      existingFingerprints.has(fp);
+    jobs.push({
       ...job,
       crawlKey,
-      alreadySaved:
-        opts.existingUrls.has(job.url) ||
-        opts.existingSourceKeys.has(crawlKey),
-    };
-  });
+      alreadySaved,
+      stage: alreadyApplied ? "Applied" : alreadySaved ? "Saved" : null,
+    });
+    if (jobs.length >= resultLimit) break;
+  }
 
   return {
     jobs,

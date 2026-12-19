@@ -18,6 +18,7 @@ import {
 import { db, json } from "../../common/prisma.js";
 import { queue } from "../../common/queue.js";
 import { looksLikeLinkedInTeaser } from "../../documents/jd-scrape.js";
+import { descriptionSimilarity } from "../../../../worker/src/collectors.js";
 
 export interface DiscoveryPosting
   extends
@@ -95,6 +96,28 @@ export async function upsertDiscoveryJob(
     profile,
     modes,
   );
+  const fp = fingerprint(payload);
+  const lookalikes = await tx.job.findMany({
+    where: { fingerprint: fp },
+    take: 20,
+  });
+  const twin = lookalikes.find((job) => {
+    const old = job.payload as unknown as Job;
+    return (
+      descriptionSimilarity(old.description || "", payload.description || "") >
+      0.95
+    );
+  });
+  if (twin) {
+    await tx.sourceRecord.upsert({
+      where: {
+        provider_externalId: { provider, externalId: sourceId },
+      },
+      update: { jobId: twin.id, lastSeen: new Date() },
+      create: { provider, externalId: sourceId, jobId: twin.id },
+    });
+    return twin;
+  }
   return tx.job.upsert({
     where: { url },
     update: {},
@@ -103,7 +126,7 @@ export async function upsertDiscoveryJob(
       title: payload.title,
       location: payload.location,
       url,
-      fingerprint: fingerprint(payload),
+      fingerprint: fp,
       payload: json(payload),
       sightings: { create: { provider, externalId: sourceId } },
     },

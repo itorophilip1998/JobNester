@@ -10,7 +10,13 @@ import {
 import helmet from "helmet";
 import { rateLimit } from "express-rate-limit";
 import { AppModule } from "./app.module.js";
-import { apiOrigin, webOrigin } from "./config/index.js";
+import {
+  apiOrigin,
+  extensionOrigins,
+  isAllowedBrowserOrigin,
+  localWebOrigins,
+  webOrigin,
+} from "./config/index.js";
 import { isOwner } from "./modules/auth/index.js";
 
 async function main() {
@@ -21,13 +27,20 @@ async function main() {
   const express = app.getHttpAdapter().getInstance();
   if (process.env.TRUST_PROXY === "1") express.set("trust proxy", 1);
   app.use(helmet());
+  const allowedOrigins = [
+    ...localWebOrigins(webOrigin),
+    ...extensionOrigins,
+    ...(process.env.PUBLIC_PORTFOLIO_ORIGINS || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  ];
   app.enableCors({
-    origin: [
-      webOrigin,
-      ...(process.env.PUBLIC_PORTFOLIO_ORIGINS || "")
-        .split(",")
-        .filter(Boolean),
-    ],
+    origin: (origin, callback) => {
+      if (!origin || allowedOrigins.includes(origin) || isAllowedBrowserOrigin(origin))
+        callback(null, true);
+      else callback(null, false);
+    },
     credentials: true,
     methods: ["GET", "POST", "OPTIONS"],
   });
@@ -66,7 +79,7 @@ async function main() {
         .json({ message: "Sign in with the configured owner account." });
     if (
       !["GET", "HEAD"].includes(req.method) &&
-      req.headers.origin !== webOrigin
+      !isAllowedBrowserOrigin(String(req.headers.origin || ""))
     )
       return res
         .status(403)

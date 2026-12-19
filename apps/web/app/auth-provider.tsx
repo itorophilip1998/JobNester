@@ -44,10 +44,14 @@ export function AppAuthProvider({ children }: { children: ReactNode }) {
   );
 }
 export const useAppAuth = () => useContext(AuthContext);
-export function LoginControl() {
+export function LoginControl({
+  label = "Sign in",
+}: {
+  label?: string;
+} = {}) {
   return configured ? (
     <SignInButton mode="modal">
-      <button className="btn">Sign in to edit with Clerk</button>
+      <button className="btn">{label}</button>
     </SignInButton>
   ) : (
     <p className="fine-print">

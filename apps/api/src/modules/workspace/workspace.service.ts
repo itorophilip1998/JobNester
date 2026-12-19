@@ -42,7 +42,12 @@ import {
   extractAtsKeywords,
   scoreAtsFit,
   weaveAtsKeywords,
+  ensureAtsCoverage,
   tailorStudioResumeForJob,
+  mergeAnswerMemory,
+  answerMemoryKey,
+  isEeoQuestionLabel,
+  type AnswerMemoryItem,
 } from "@jobnester/core";
 import { seal, unseal } from "../../common/security.js";
 import { db, json } from "../../common/prisma.js";
@@ -304,6 +309,18 @@ export const profileSchema = z
     contactEmail: z.union([z.literal(""), z.email()]).optional(),
     phone: z.string().max(50).optional(),
     portfolioUrl: optionalUrl.optional(),
+    answerMemory: z
+      .array(
+        z.object({
+          key: z.string().trim().min(1).max(120),
+          label: z.string().trim().min(1).max(200),
+          value: z.string().trim().min(1).max(2000),
+          kind: z.enum(["text", "yesno", "select"]).default("text"),
+          updatedAt: z.string().max(40),
+        }),
+      )
+      .max(80)
+      .optional(),
   })
   .refine(
     (p) => !p.confirmed || canConfirmProfile(p),
@@ -704,6 +721,27 @@ const schemas: Record<string, z.ZodType> = {
   "studio.editChat": z.object({
     draftId: id,
     message: z.string().trim().min(2).max(4000),
+  }),
+  "extension.markApplied": z.object({
+    applicationId: id.optional(),
+    jobId: id.optional(),
+    draftId: id.optional(),
+    note: z.string().trim().max(500).optional(),
+  }),
+  "extension.saveAnswers": z.object({
+    answers: z
+      .array(
+        z.object({
+          key: z.string().trim().min(1).max(120),
+          label: z.string().trim().min(1).max(200),
+          value: z.string().trim().min(1).max(2000),
+          kind: z.enum(["text", "yesno", "select"]).default("text"),
+          updatedAt: z.string().max(40).optional(),
+        }),
+      )
+      .min(1)
+      .max(40),
+    company: z.string().trim().max(200).optional(),
   }),
 };
 
@@ -1241,6 +1279,111 @@ export class AppService {
           },
         });
         break;
+      }
+      case "extension.saveAnswers": {
+        const profile = o.profile as unknown as Profile;
+        const now = new Date().toISOString();
+        const incoming: AnswerMemoryItem[] = [];
+        for (const row of d.answers || []) {
+          const label = String(row.label || "").trim();
+          const value = String(row.value || "").trim();
+          if (!label || !value || isEeoQuestionLabel(label)) continue;
+          const key =
+            String(row.key || "").trim() ||
+            answerMemoryKey(label, d.company || "");
+          if (!key) continue;
+          incoming.push({
+            key,
+            label: label.slice(0, 200),
+            value: value.slice(0, 2000),
+            kind:
+              row.kind === "yesno" || row.kind === "select"
+                ? row.kind
+                : /^(yes|no)$/i.test(value)
+                  ? "yesno"
+                  : "text",
+            updatedAt: row.updatedAt || now,
+          });
+        }
+        if (!incoming.length) return { ok: true, saved: 0, answerMemory: profile.answerMemory || [] };
+        const answerMemory = mergeAnswerMemory(profile.answerMemory, incoming);
+        const nextProfile: Profile = { ...profile, answerMemory };
+        const visa = answerMemory.find((item) => item.key === "visa_sponsorship");
+        if (visa) {
+          const v = visa.value.toLowerCase();
+          if (v === "yes" || v.startsWith("yes")) nextProfile.needsSponsorship = true;
+          if (v === "no" || v.startsWith("no")) nextProfile.needsSponsorship = false;
+        }
+        const residence = answerMemory.find(
+          (item) => item.key === "country_of_residence" || item.key === "phone_country",
+        );
+        if (residence?.value && !/^\+?\d/.test(residence.value)) {
+          nextProfile.country = residence.value;
+        }
+        await db.owner.update({
+          where: { id: o.id },
+          data: { profile: json(nextProfile) },
+        });
+        return {
+          ok: true,
+          saved: incoming.length,
+          answerMemory,
+        };
+      }
+      case "extension.markApplied": {
+        let app = d.applicationId
+          ? await db.application.findUnique({ where: { id: d.applicationId } })
+          : null;
+        if (!app && d.jobId) {
+          app = await db.application.findUnique({ where: { jobId: d.jobId } });
+        }
+        if (!app && d.jobId) {
+          app = await db.application.create({
+            data: {
+              jobId: d.jobId,
+              stage: "Saved",
+              events: {
+                create: {
+                  type: "status",
+                  note: "Created from Chrome apply extension",
+                },
+              },
+            },
+          });
+        }
+        if (!app)
+          throw new BadRequestException(
+            "Save this job in JobNester before marking it Applied.",
+          );
+        if (app.stage === "Applied" && app.appliedAt) {
+          return {
+            applicationId: app.id,
+            stage: "Applied",
+            alreadyApplied: true,
+          };
+        }
+        const draftNote = d.draftId ? ` · Studio draft ${d.draftId}` : "";
+        const note =
+          d.note?.trim() ||
+          `Marked Applied via Chrome extension${draftNote}`;
+        const updated = await db.application.update({
+          where: { id: app.id },
+          data: {
+            stage: "Applied",
+            appliedAt: app.appliedAt || new Date(),
+            events: {
+              create: {
+                type: "status",
+                note,
+              },
+            },
+          },
+        });
+        return {
+          applicationId: updated.id,
+          stage: updated.stage,
+          alreadyApplied: false,
+        };
       }
       case "application.update": {
         const a = await db.application.findUniqueOrThrow({
@@ -1996,6 +2139,20 @@ export class AppService {
           changed = [...changed, `Aligned title to ${jdTitle}`];
           method = `${method}+title-aligned`;
         }
+        const covered = ensureAtsCoverage(
+          enriched,
+          jdText,
+          atsKeywordsClean,
+        );
+        if (covered.changed) {
+          enriched = covered.structured;
+          plainText = covered.plainText;
+          atsFit = covered.atsFit;
+          changed = [
+            ...changed,
+            `Revamped ATS coverage to ${atsFit.score}%`,
+          ];
+        }
         const draft = await db.studioDraft.create({
           data: {
             libraryResumeId: library.id,
@@ -2102,7 +2259,28 @@ export class AppService {
             "Could not apply an AI edit right now. Try again or switch to Manual edit.";
           method = "error";
         }
-        const plainText = plainTextFromStructured(edited);
+        let plainText = plainTextFromStructured(edited);
+        let atsFit = scoreAtsFit(plainText, draft.jdText || "", boldTerms);
+        const wantsAts =
+          /ats|keyword|regenerate this tailored|strengthen ats/i.test(
+            d.message || "",
+          );
+        if (wantsAts && draft.jdText) {
+          const covered = ensureAtsCoverage(
+            edited,
+            draft.jdText,
+            boldTerms,
+          );
+          if (covered.changed) {
+            edited = covered.structured;
+            plainText = covered.plainText;
+            atsFit = covered.atsFit;
+            reply = `${reply} ATS coverage is now ${atsFit.score}%.`;
+            method = `${method}+keyword-weaved`;
+          } else {
+            atsFit = covered.atsFit;
+          }
+        }
         const updated = await db.studioDraft.update({
           where: { id: draft.id },
           data: {
@@ -2111,7 +2289,7 @@ export class AppService {
           },
         });
         const mapped = mapStudioDraft(updated);
-        const atsFit = scoreAtsFit(
+        atsFit = scoreAtsFit(
           mapped.plainText,
           draft.jdText || "",
           boldTerms,
@@ -2206,15 +2384,36 @@ export class AppService {
           );
         }
         const existingJobs = await db.job.findMany({
-          select: { url: true, payload: true },
+          select: {
+            url: true,
+            fingerprint: true,
+            payload: true,
+            application: {
+              select: { id: true, stage: true, appliedAt: true },
+            },
+          },
           take: 5000,
         });
         const existingUrls = new Set(existingJobs.map((j) => j.url));
+        const existingFingerprints = new Set(
+          existingJobs.map((j) => j.fingerprint).filter(Boolean),
+        );
         const existingSourceKeys = new Set(
           existingJobs.map((j) => {
             const p = j.payload as unknown as Job;
             return `${p.source}:${p.sourceId}`;
           }),
+        );
+        const appliedUrls = new Set(
+          existingJobs
+            .filter((j) => j.application?.stage === "Applied")
+            .map((j) => j.url),
+        );
+        const appliedFingerprints = new Set(
+          existingJobs
+            .filter((j) => j.application?.stage === "Applied")
+            .map((j) => j.fingerprint)
+            .filter(Boolean),
         );
         const profile = o.profile as unknown as Profile;
         const modes = o.modes as unknown as CareerMode[];
@@ -2231,22 +2430,48 @@ export class AppService {
           modeId: d.modeId || modes[0]?.id || "fullstack",
           existingUrls,
           existingSourceKeys,
+          existingFingerprints,
+          appliedUrls,
+          appliedFingerprints,
           resultLimit: batchLimit,
         });
         const savedJobs = await db.job.findMany({
           where: { url: { in: result.jobs.map((job) => canonicalUrl(job.url)) } },
           select: {
-            id: true, url: true, application: { select: { id: true } },
-            studioDrafts: { orderBy: { createdAt: "desc" }, take: 1, select: { id: true } },
+            id: true,
+            url: true,
+            fingerprint: true,
+            application: {
+              select: { id: true, stage: true, appliedAt: true },
+            },
+            studioDrafts: {
+              orderBy: { createdAt: "desc" },
+              take: 1,
+              select: { id: true },
+            },
           },
         });
         const jobsByUrl = new Map(savedJobs.map((job) => [job.url, job]));
+        const jobsByFingerprint = new Map(
+          savedJobs.map((job) => [job.fingerprint, job]),
+        );
         const jobs = result.jobs.map((job) => {
-          const saved = jobsByUrl.get(canonicalUrl(job.url));
+          const saved =
+            jobsByUrl.get(canonicalUrl(job.url)) ||
+            jobsByFingerprint.get(fingerprint(job));
+          const stage =
+            saved?.application?.stage ||
+            job.stage ||
+            (saved?.application ? "Saved" : null);
           return {
             ...job,
             id: saved?.id || job.id,
-            alreadySaved: !!saved?.application,
+            alreadySaved: !!saved?.application || !!job.alreadySaved,
+            stage,
+            appliedAt: saved?.application?.appliedAt?.toISOString?.()
+              || saved?.application?.appliedAt
+              || job.appliedAt
+              || null,
             studioDraftId: saved?.studioDrafts[0]?.id,
           };
         });

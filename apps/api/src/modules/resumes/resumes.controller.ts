@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Controller,
   Get,
+  Inject,
   Param,
   Post,
   Req,
@@ -31,7 +32,7 @@ import { AppService } from "../workspace/workspace.service.js";
 
 @Controller("api")
 export class ResumesController {
-  constructor(private readonly workspace: AppService) {}
+  constructor(@Inject(AppService) private readonly workspace: AppService) {}
 
   @Post("resume/import")
   @UseInterceptors(

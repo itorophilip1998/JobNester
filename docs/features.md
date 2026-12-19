@@ -37,10 +37,10 @@ Product contract for the single-owner Docker stack.
 
 ## E. Discover Jobs (crawl → clean → choose → save)
 
-- Calm search form: resume chip, title dropdown, posted-date window, workplace, requirements notes, **Search**
+- Calm search form: resume chip, title dropdown, posted-date window, workplace, requirements notes, **Find matching jobs**
 - `discovery.crawl` live-fetches Greenhouse / Lever / Ashby boards (seeds starter boards if none), cleans/dedupes, ranks by title/workplace/`postedAt`/CV fit, and returns a **preview table** without writing to the DB
-- Results appear **only after** crawl returns matches; table: select, title, company, JD, email, apply link, fit
-- `discovery.keep` saves selected rows into Jobs + **Applications (Saved)** for later review
+- Results appear **only after** crawl returns matches, sorted by match; table: select, title, company, JD, email, Apply, fit + reason
+- **Save & generate resumes** saves selected rows into Jobs + **Applications (Saved)** and starts tailored CV generation in one click
 - Deep-link shortcuts open LinkedIn, Indeed, Jobright, and Fullstack (no scraping of those sites)
 - Full-viewport staged loading overlay during crawl/clean/preview
 - Title presets: Fullstack / DevOps and Cloud/Platform / AI and ML / Mobile / Software / Frontend / Backend / Other…
@@ -67,6 +67,20 @@ Product contract for the single-owner Docker stack.
 - Structure-preserving enrich (`POST /v1/resumes/enrich`): only add/lightly edit inside the selected resume’s style; optional bold terms
 - Publish share link: `GET /api/public/studio/:token` (PDF); draft download with inline bold
 - Recruiter nav item removed (CRUD still unused in API)
+
+## G3. Chrome apply autofill (no auto-submit)
+
+- Manifest V3 extension in `apps/extension` (load unpacked; see that README)
+- Reuses the Clerk session from the JobNester web app in the same browser profile (bridge content script → Bearer token)
+- `GET /api/extension/autofill?url=` returns profile, job, cover letter, and best Studio draft; PDF via existing studio download
+- Adapters: Greenhouse, Lever, Ashby + generic heuristic filler; resume file upload via `DataTransfer`
+- Click **Apply** from Discover/Applications hands the draft off; the ATS banner appears immediately and autofills because Apply was the explicit user action
+- After submit, confirm **Applied**, then **Next** opens the next ready job in the same tab
+- Download PDF, Revamp ATS, and edit-note remain available under More — without returning to Studio
+- Never auto-submits. Random ATS visits still require Fill again / popup Fill
+- After Submit/Apply click or thank-you URL, confirm prompt marks the job **Applied** (`extension.markApplied`); manual Mark Applied on banner/popup
+- `EXTENSION_ORIGINS` allowlists `chrome-extension://…` for CORS and mutating POSTs
+- Discover / Applications show an “Apply with extension” hint when the bridge is present
 
 ## H. Integrations
 
@@ -95,4 +109,4 @@ Product contract for the single-owner Docker stack.
 
 ## Out of scope
 
-Multi-user/multi-portfolio, LinkedIn/Indeed scraping, ATS auto-submit, guessing recruiter emails, Rust rewrite, free-form conversational career coaching (CV chat is limited to structured Master CV patches).
+Multi-user/multi-portfolio, LinkedIn/Indeed scraping, ATS auto-submit (autofill/upload only), guessing recruiter emails, Rust rewrite, free-form conversational career coaching (CV chat is limited to structured Master CV patches), Chrome Web Store publishing pipeline.
