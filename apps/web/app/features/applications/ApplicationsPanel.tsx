@@ -20,7 +20,7 @@ import {
   type Job,
   type Stage,
 } from "@jobnester/core";
-import { Badge, Button, Empty } from "../../ui/primitives";
+import { Badge, Button, Empty, Field } from "../../ui/primitives";
 import {
   applyLinkDataAttrs,
   applyQueueFrom,
@@ -73,6 +73,64 @@ function initials(company: string) {
 
 type Row = { app: Application; job: Job };
 
+type AppliedRange = "any" | "today" | "yesterday" | "7d" | "30d" | "custom";
+type SortOrder = "newest" | "oldest" | "company";
+
+function activityAt(app: Application) {
+  return app.appliedAt || app.createdAt || "";
+}
+
+function localDay(value: string) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${date.getFullYear()}-${month}-${day}`;
+}
+
+function formatWhen(value?: string | null) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleString(undefined, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  });
+}
+
+function inAppliedRange(
+  app: Application,
+  range: AppliedRange,
+  day: string,
+  from: string,
+  to: string,
+) {
+  if (range === "any" && !day) return true;
+  const stamp = app.appliedAt || (range === "any" ? "" : activityAt(app));
+  if (!stamp) return false;
+  const valueDay = localDay(stamp);
+  if (day) return valueDay === day;
+  const today = localDay(new Date().toISOString());
+  if (range === "today") return valueDay === today;
+  if (range === "yesterday") {
+    const y = new Date();
+    y.setDate(y.getDate() - 1);
+    return valueDay === localDay(y.toISOString());
+  }
+  if (range === "7d" || range === "30d") {
+    const start = new Date();
+    start.setHours(0, 0, 0, 0);
+    start.setDate(start.getDate() - (range === "7d" ? 6 : 29));
+    return new Date(stamp).getTime() >= start.getTime();
+  }
+  if (range === "custom") {
+    if (from && valueDay < from) return false;
+    if (to && valueDay > to) return false;
+    return true;
+  }
+  return true;
+}
+
 function PageTitle({
   eyebrow,
   title,
@@ -99,17 +157,36 @@ export function ApplicationsPanel({
   onOpenApplication,
   onFindJob,
   onStartAiApply,
+  onLogApplication,
   aiApplyBusy,
 }: {
   s: AppState;
   onOpenApplication: (job: Job) => void;
   onFindJob: () => void;
   onStartAiApply?: () => void | Promise<void>;
+  onLogApplication?: (data: {
+    company: string;
+    title: string;
+    url: string;
+    location: string;
+    appliedAt: string;
+  }) => Promise<boolean>;
   aiApplyBusy?: boolean;
 }) {
   const [hubStage, setHubStage] = useState<Stage | null>(null);
   const [stageFilter, setStageFilter] = useState<Stage | "All">("All");
   const [query, setQuery] = useState("");
+  const [companyFilter, setCompanyFilter] = useState("All");
+  const [locationFilter, setLocationFilter] = useState("All");
+  const [rangeFilter, setRangeFilter] = useState<AppliedRange>("any");
+  const [dayFilter, setDayFilter] = useState("");
+  const [fromDay, setFromDay] = useState("");
+  const [toDay, setToDay] = useState("");
+  const [followFilter, setFollowFilter] = useState<"any" | "scheduled" | "due">(
+    "any",
+  );
+  const [sortOrder, setSortOrder] = useState<SortOrder>("newest");
+  const [logOpen, setLogOpen] = useState(false);
   const autoMode = s.settings.autoApplyMode || "off";
   const today = new Date().toISOString().slice(0, 10);
   const usedToday =
@@ -141,16 +218,58 @@ export function ApplicationsPanel({
     return counts;
   }, [rows]);
 
+  const companies = useMemo(
+    () => [...new Set(rows.map(({ job }) => job.company))].sort(),
+    [rows],
+  );
+  const locations = useMemo(
+    () =>
+      [...new Set(rows.map(({ job }) => job.location).filter(Boolean))].sort(),
+    [rows],
+  );
+
   const listRows = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return rows.filter(({ app, job }) => {
+    const today = localDay(new Date().toISOString());
+    const filtered = rows.filter(({ app, job }) => {
       if (stageFilter !== "All" && app.stage !== stageFilter) return false;
+      if (companyFilter !== "All" && job.company !== companyFilter) return false;
+      if (locationFilter !== "All" && job.location !== locationFilter)
+        return false;
+      if (!inAppliedRange(app, rangeFilter, dayFilter, fromDay, toDay))
+        return false;
+      if (followFilter === "scheduled" && !app.followUp) return false;
+      if (
+        followFilter === "due" &&
+        (!app.followUp || localDay(app.followUp) > today)
+      )
+        return false;
       if (!q) return true;
       return `${job.title} ${job.company} ${job.location}`
         .toLowerCase()
         .includes(q);
     });
-  }, [rows, stageFilter, query]);
+    return filtered.sort((a, b) => {
+      if (sortOrder === "company")
+        return a.job.company.localeCompare(b.job.company);
+      const delta =
+        new Date(activityAt(b.app)).getTime() -
+        new Date(activityAt(a.app)).getTime();
+      return sortOrder === "oldest" ? -delta : delta;
+    });
+  }, [
+    rows,
+    stageFilter,
+    query,
+    companyFilter,
+    locationFilter,
+    rangeFilter,
+    dayFilter,
+    fromDay,
+    toDay,
+    followFilter,
+    sortOrder,
+  ]);
 
   const applyReady: ApplyHandoff[] = useMemo(
     () =>
@@ -177,6 +296,14 @@ export function ApplicationsPanel({
     setHubStage(null);
     setStageFilter("All");
     setQuery("");
+    setCompanyFilter("All");
+    setLocationFilter("All");
+    setRangeFilter("any");
+    setDayFilter("");
+    setFromDay("");
+    setToDay("");
+    setFollowFilter("any");
+    setSortOrder("newest");
   }
 
   if (!hubStage) {
@@ -202,6 +329,11 @@ export function ApplicationsPanel({
                 <Plus size={15} />
                 Find a job
               </Button>
+              {onLogApplication && (
+                <Button secondary onClick={() => setLogOpen((open) => !open)}>
+                  Log application
+                </Button>
+              )}
             </>
           }
         />
@@ -212,6 +344,56 @@ export function ApplicationsPanel({
             under Settings.
           </p>
         )}
+        {logOpen && onLogApplication && (
+          <form
+            className="app-log-form"
+            onSubmit={async (event) => {
+              event.preventDefault();
+              const form = new FormData(event.currentTarget);
+              const appliedLocal = String(form.get("appliedAt") || "");
+              const ok = await onLogApplication({
+                company: String(form.get("company") || ""),
+                title: String(form.get("title") || ""),
+                url: String(form.get("url") || ""),
+                location: String(form.get("location") || "Not specified"),
+                appliedAt: appliedLocal
+                  ? new Date(appliedLocal).toISOString()
+                  : new Date().toISOString(),
+              });
+              if (ok) setLogOpen(false);
+            }}
+          >
+            <Field label="Company">
+              <input name="company" required maxLength={150} />
+            </Field>
+            <Field label="Job title">
+              <input name="title" required maxLength={200} />
+            </Field>
+            <Field label="Application URL">
+              <input name="url" type="url" required placeholder="https://" />
+            </Field>
+            <Field label="Location">
+              <input name="location" maxLength={200} placeholder="Remote" />
+            </Field>
+            <Field label="Applied date and time">
+              <input
+                name="appliedAt"
+                type="datetime-local"
+                required
+                defaultValue={(() => {
+                  const now = new Date();
+                  const pad = (n: number) => String(n).padStart(2, "0");
+                  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}T${pad(now.getHours())}:${pad(now.getMinutes())}`;
+                })()}
+              />
+            </Field>
+            <Button type="submit">Save applied job</Button>
+          </form>
+        )}
+        <p className="app-list-count muted">
+          {rows.filter(({ app }) => app.appliedAt).length} applied
+          {rows.filter(({ app }) => app.appliedAt).length === 1 ? "" : "s"}
+        </p>
         <div className="app-hub-grid" role="list">
           {APPLICATION_HUB_STAGES.map((stage) => {
             const meta = HUB_META[stage];
@@ -259,7 +441,7 @@ export function ApplicationsPanel({
       <PageTitle
         eyebrow={hubStage.toUpperCase()}
         title={`${hubStage} applications`}
-        description="Filter by stage or search — click a card to update status, notes, and next steps."
+        description="Newest applications first. Filter by the day you applied, company, location, and follow-up."
         action={
           <Button secondary onClick={backToHub}>
             <ArrowLeft size={15} />
@@ -300,6 +482,108 @@ export function ApplicationsPanel({
             </button>
           ))}
         </div>
+      </div>
+      <div className="app-filter-grid">
+        <label>
+          Applied day
+          <input
+            type="date"
+            value={dayFilter}
+            onChange={(e) => {
+              setDayFilter(e.target.value);
+              if (e.target.value) setRangeFilter("any");
+            }}
+          />
+        </label>
+        <label>
+          Applied range
+          <select
+            value={rangeFilter}
+            onChange={(e) => {
+              setRangeFilter(e.target.value as AppliedRange);
+              setDayFilter("");
+            }}
+          >
+            <option value="any">Any day</option>
+            <option value="today">Today</option>
+            <option value="yesterday">Yesterday</option>
+            <option value="7d">Last 7 days</option>
+            <option value="30d">Last 30 days</option>
+            <option value="custom">Custom range</option>
+          </select>
+        </label>
+        {rangeFilter === "custom" && (
+          <>
+            <label>
+              From
+              <input
+                type="date"
+                value={fromDay}
+                onChange={(e) => setFromDay(e.target.value)}
+              />
+            </label>
+            <label>
+              To
+              <input
+                type="date"
+                value={toDay}
+                onChange={(e) => setToDay(e.target.value)}
+              />
+            </label>
+          </>
+        )}
+        <label>
+          Company
+          <select
+            value={companyFilter}
+            onChange={(e) => setCompanyFilter(e.target.value)}
+          >
+            <option value="All">All companies</option>
+            {companies.map((company) => (
+              <option key={company} value={company}>
+                {company}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Location
+          <select
+            value={locationFilter}
+            onChange={(e) => setLocationFilter(e.target.value)}
+          >
+            <option value="All">All locations</option>
+            {locations.map((location) => (
+              <option key={location} value={location}>
+                {location}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Follow-up
+          <select
+            value={followFilter}
+            onChange={(e) =>
+              setFollowFilter(e.target.value as "any" | "scheduled" | "due")
+            }
+          >
+            <option value="any">Any follow-up</option>
+            <option value="scheduled">Has follow-up</option>
+            <option value="due">Follow-up due</option>
+          </select>
+        </label>
+        <label>
+          Sort
+          <select
+            value={sortOrder}
+            onChange={(e) => setSortOrder(e.target.value as SortOrder)}
+          >
+            <option value="newest">Newest applied or added</option>
+            <option value="oldest">Oldest applied or added</option>
+            <option value="company">Company A–Z</option>
+          </select>
+        </label>
       </div>
       <p className="app-list-count muted">
         {listRows.length} role{listRows.length === 1 ? "" : "s"}
@@ -380,11 +664,11 @@ export function ApplicationsPanel({
                       Follow up {new Date(app.followUp).toLocaleDateString()}
                     </span>
                   )}
-                  {app.appliedAt && (
-                    <span>
-                      Applied {new Date(app.appliedAt).toLocaleDateString()}
-                    </span>
-                  )}
+                  {app.appliedAt ? (
+                    <span>Applied {formatWhen(app.appliedAt)}</span>
+                  ) : app.createdAt ? (
+                    <span>Added {formatWhen(app.createdAt)}</span>
+                  ) : null}
                 </div>
                 <div className="app-job-card-foot">
                   <span>Open application</span>
