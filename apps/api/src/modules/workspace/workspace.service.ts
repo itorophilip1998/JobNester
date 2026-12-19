@@ -46,7 +46,6 @@ import {
   tailorStudioResumeForJob,
   mergeAnswerMemory,
   answerMemoryKey,
-  isEeoQuestionLabel,
   type AnswerMemoryItem,
 } from "@jobnester/core";
 import { seal, unseal } from "../../common/security.js";
@@ -625,6 +624,20 @@ const schemas: Record<string, z.ZodType> = {
       })
       .nullable()
       .optional(),
+    autoApplyMode: z.enum(["off", "assist", "autonomous"]).optional(),
+    autoApplyMinScore: z.number().int().min(0).max(100).optional(),
+    autoApplyDailyCap: z
+      .number()
+      .int()
+      .min(1)
+      .max(DISCOVER_STUDIO_BATCH_LIMIT)
+      .optional(),
+    autoApplyCountDate: z.string().max(20).optional(),
+    autoApplyCountToday: z.number().int().min(0).max(100).optional(),
+  }),
+  "autoApply.buildQueue": z.object({
+    modeId: z.string().trim().min(1).max(80).optional(),
+    limit: z.number().int().min(1).max(DISCOVER_STUDIO_BATCH_LIMIT).optional(),
   }),
   "ai.credentials.save": z
     .object({
@@ -727,6 +740,7 @@ const schemas: Record<string, z.ZodType> = {
     jobId: id.optional(),
     draftId: id.optional(),
     note: z.string().trim().max(500).optional(),
+    autonomous: z.boolean().optional(),
   }),
   "extension.saveAnswers": z.object({
     answers: z
@@ -1287,7 +1301,7 @@ export class AppService {
         for (const row of d.answers || []) {
           const label = String(row.label || "").trim();
           const value = String(row.value || "").trim();
-          if (!label || !value || isEeoQuestionLabel(label)) continue;
+          if (!label || !value) continue;
           const key =
             String(row.key || "").trim() ||
             answerMemoryKey(label, d.company || "");
@@ -1379,10 +1393,104 @@ export class AppService {
             },
           },
         });
+        if (d.autonomous) {
+          const settings = o.settings as unknown as Settings;
+          const today = new Date().toISOString().slice(0, 10);
+          const sameDay = settings.autoApplyCountDate === today;
+          const nextSettings: Settings = {
+            ...settings,
+            autoApplyCountDate: today,
+            autoApplyCountToday: (sameDay ? settings.autoApplyCountToday || 0 : 0) + 1,
+          };
+          await db.owner.update({
+            where: { id: o.id },
+            data: { settings: json(nextSettings) },
+          });
+        }
         return {
           applicationId: updated.id,
           stage: updated.stage,
           alreadyApplied: false,
+        };
+      }
+      case "autoApply.buildQueue": {
+        const settings = o.settings as unknown as Settings;
+        const mode =
+          (settings.autoApplyMode as string) || "off";
+        if (mode === "off") {
+          return {
+            ok: false,
+            error:
+              "Turn on AI apply in Settings (Assist or Autonomous) before starting a queue.",
+            queue: [],
+          };
+        }
+        const today = new Date().toISOString().slice(0, 10);
+        const used =
+          settings.autoApplyCountDate === today
+            ? settings.autoApplyCountToday || 0
+            : 0;
+        const cap = Math.min(
+          DISCOVER_STUDIO_BATCH_LIMIT,
+          Math.max(1, settings.autoApplyDailyCap || settings.dailyTarget || 10),
+        );
+        const remaining = Math.max(0, cap - used);
+        if (!remaining) {
+          return {
+            ok: false,
+            error: `Daily AI apply cap reached (${cap}). Raise the cap in Settings or try tomorrow.`,
+            queue: [],
+            used,
+            cap,
+          };
+        }
+        const modeId =
+          d.modeId ||
+          (o.modes as unknown as CareerMode[])?.[0]?.id ||
+          "fullstack";
+        const minScore = Math.max(0, Math.min(100, settings.autoApplyMinScore ?? 70));
+        const limit = Math.min(remaining, d.limit || cap);
+        const jobs = await db.job.findMany({
+          where: { active: true, hidden: false },
+          include: {
+            application: true,
+            studioDrafts: { orderBy: { updatedAt: "desc" }, take: 1 },
+          },
+        });
+        const profile = o.profile as unknown as Profile;
+        const modes = o.modes as unknown as CareerMode[];
+        const ranked = jobs
+          .map((row) => {
+            const payload = row.payload as unknown as Job;
+            const app = row.application;
+            const draftId = row.studioDrafts[0]?.id || null;
+            if (!app || app.stage !== "Saved" || app.appliedAt) return null;
+            if (!draftId) return null;
+            const matched = matchAll(payload, profile, modes);
+            const m = matched[modeId] || Object.values(matched)[0];
+            const score = m?.cvFit?.score ?? m?.score ?? 0;
+            if (score < minScore) return null;
+            return {
+              url: payload.url || row.url,
+              draftId,
+              jobId: row.id,
+              title: payload.title || row.title,
+              company: payload.company || row.company,
+              score,
+            };
+          })
+          .filter(Boolean)
+          .sort((a, b) => (b!.score || 0) - (a!.score || 0))
+          .slice(0, limit)
+          .map(({ score: _s, ...item }) => item);
+        return {
+          ok: true,
+          mode,
+          queue: ranked,
+          used,
+          cap,
+          remaining: remaining - ranked.length,
+          minScore,
         };
       }
       case "application.update": {
@@ -1647,6 +1755,27 @@ export class AppService {
           ...prev,
           ...d,
           dailyTarget: clampDailyTarget(d.dailyTarget ?? prev.dailyTarget),
+          autoApplyDailyCap: clampDailyTarget(
+            d.autoApplyDailyCap ??
+              prev.autoApplyDailyCap ??
+              d.dailyTarget ??
+              prev.dailyTarget,
+          ),
+          autoApplyMinScore: Math.max(
+            0,
+            Math.min(
+              100,
+              Number(
+                d.autoApplyMinScore ?? prev.autoApplyMinScore ?? 70,
+              ) || 70,
+            ),
+          ),
+          autoApplyMode:
+            d.autoApplyMode === "assist" || d.autoApplyMode === "autonomous"
+              ? d.autoApplyMode
+              : d.autoApplyMode === "off"
+                ? "off"
+                : prev.autoApplyMode || "off",
           aiProvider: isAiProvider(provider) ? provider : "gemini",
           aiModel: model,
           geminiModel:
