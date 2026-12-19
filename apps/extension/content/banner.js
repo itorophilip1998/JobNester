@@ -102,8 +102,15 @@
       if (!res?.ok) throw new Error(res?.error || "Fill failed");
       setStatus(fillSummary(res.result));
       // Learn whatever is on the form now so the next ATS can reuse it fast.
+      const JN = window.__JOBNESTER_FILL;
+      const answers = JN?.captureAnswers ? JN.captureAnswers("") : [];
+      if (JN?.persistAnswersLocal) void JN.persistAnswersLocal("");
       chrome.runtime
-        .sendMessage({ type: "SAVE_ANSWERS", tabUrl: location.href })
+        .sendMessage({
+          type: "SAVE_ANSWERS",
+          answers,
+          tabUrl: location.href,
+        })
         .catch(() => {});
       await maybeAutonomousContinue(res.result);
     } catch (err) {
@@ -190,8 +197,15 @@
           filling = false;
           if (!res?.ok) throw new Error(res?.error || "Fill failed");
           setStatus(fillSummary(res.result));
+          const JN = window.__JOBNESTER_FILL;
+          const answers = JN?.captureAnswers ? JN.captureAnswers("") : [];
+          if (JN?.persistAnswersLocal) void JN.persistAnswersLocal("");
           chrome.runtime
-            .sendMessage({ type: "SAVE_ANSWERS", tabUrl: location.href })
+            .sendMessage({
+              type: "SAVE_ANSWERS",
+              answers,
+              tabUrl: location.href,
+            })
             .catch(() => {});
           await maybeAutonomousContinue(res.result);
         } else if (action === "download") {
