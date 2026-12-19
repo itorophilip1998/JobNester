@@ -84,14 +84,14 @@ export function structuredDocumentHtml(
     margin-bottom: 1.5pt;
   }
   .heading {
-    font-size: 10.5pt;
+    font-size: 10pt;
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.08em;
     color: #0f172a;
-    margin: 13pt 0 5pt;
-    padding-bottom: 3pt;
-    border-bottom: 1.15pt solid #0f172a;
+    margin: 15pt 0 6pt;
+    padding-bottom: 3.5pt;
+    border-bottom: 1pt solid #0f172a;
     break-after: avoid;
   }
   .role-row {
@@ -99,39 +99,40 @@ export function structuredDocumentHtml(
     justify-content: space-between;
     gap: 12pt;
     align-items: baseline;
-    margin: 8pt 0 1.5pt;
+    margin: 10pt 0 2pt;
     break-after: avoid;
   }
   .role-left {
-    font-size: 10.5pt;
+    font-size: 10pt;
     font-weight: 700;
     color: #0f172a;
     flex: 1;
     min-width: 0;
   }
   .role-right {
-    font-size: 9.5pt;
+    font-size: 9pt;
     color: #334155;
     white-space: nowrap;
     text-align: right;
   }
   .role {
-    font-size: 10.5pt;
+    font-size: 10pt;
     font-weight: 700;
-    margin: 8pt 0 1.5pt;
+    margin: 10pt 0 2pt;
     break-after: avoid;
   }
   .employer {
-    font-size: 9.5pt;
+    font-size: 9pt;
     color: #475569;
-    margin-bottom: 3.5pt;
+    margin-bottom: 4pt;
     break-after: avoid;
   }
-  .body { margin-bottom: 3.5pt; }
+  .body { margin-bottom: 5pt; line-height: 1.42; }
   .list {
     padding-left: 14pt;
     text-indent: -14pt;
-    margin-bottom: 2.5pt;
+    margin-bottom: 3.25pt;
+    line-height: 1.4;
     break-inside: avoid;
   }
   .marker { display: inline-block; width: 14pt; text-indent: 0; }
