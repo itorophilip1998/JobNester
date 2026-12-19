@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>JobNester Autofill</title>
+    <link rel="icon" type="image/png" sizes="32x32" href="icons/icon-32.png" />
+    <link rel="icon" type="image/png" sizes="16x16" href="icons/icon-16.png" />
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="header">
+      <div>
+        <p class="eyebrow">JobNester</p>
+        <h1>Apply autofill</h1>
+      </div>
+      <span id="statusPill" class="pill muted">Checking…</span>
+    </header>
+
+    <p id="pageHint" class="hint">
+      Click Apply in JobNester. This fills the form, then you submit and go Next.
+    </p>
+
+    <section id="signedOut" class="panel hidden">
+      <p>Sign in to JobNester in this browser profile to load your resume.</p>
+      <button type="button" id="openLogin" class="primary">Open JobNester</button>
+    </section>
+
+    <section id="main" class="panel hidden">
+      <div id="jobMeta" class="meta muted"></div>
+      <div id="matchHint" class="match-hint hidden"></div>
+
+      <label class="field">
+        <span>Resume draft</span>
+        <select id="draftSelect"></select>
+      </label>
+
+      <div class="actions">
+        <button type="button" id="fillBtn" class="primary">Fill & upload</button>
+        <button type="button" id="markAppliedBtn" class="secondary">Mark Applied</button>
+      </div>
+      <div class="actions secondary-actions">
+        <button type="button" id="nextBtn" class="primary hidden">Next job</button>
+      </div>
+      <div class="actions secondary-actions">
+        <button type="button" id="downloadBtn" class="secondary">Download</button>
+        <button type="button" id="regenBtn" class="secondary">Revamp ATS</button>
+      </div>
+      <div class="actions secondary-actions">
+        <a id="pdfLink" class="secondary link-btn hidden" href="#" target="_blank" rel="noreferrer"
+          >PDF link</a
+        >
+      </div>
+
+      <details id="editDetails">
+        <summary>Modify without Studio</summary>
+        <label class="field">
+          <span>Name</span>
+          <input id="editName" type="text" autocomplete="name" />
+        </label>
+        <label class="field">
+          <span>Email</span>
+          <input id="editEmail" type="email" autocomplete="email" />
+        </label>
+        <label class="field">
+          <span>Phone</span>
+          <input id="editPhone" type="tel" autocomplete="tel" />
+        </label>
+        <label class="field">
+          <span>Cover letter</span>
+          <textarea id="editCover" rows="3"></textarea>
+        </label>
+        <label class="field">
+          <span>Resume edit note (uses JD + this note)</span>
+          <input
+            id="editNote"
+            type="text"
+            placeholder="e.g. Emphasize platform leadership"
+          />
+        </label>
+        <button type="button" id="applyNoteBtn" class="secondary full">
+          Apply note to resume
+        </button>
+      </details>
+
+      <div id="result" class="result hidden"></div>
+      <div id="skipped" class="skipped hidden"></div>
+
+      <button type="button" id="openStudio" class="linkish">Open in Studio (optional)</button>
+    </section>
+
+    <section id="errorPanel" class="panel error hidden"></section>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>
