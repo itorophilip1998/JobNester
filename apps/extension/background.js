@@ -5,11 +5,16 @@ const session = {
   token: null,
   tokenAt: 0,
   pdfCache: new Map(),
-  /** @type {null | { url: string, draftId?: string|null, jobId?: string|null, title?: string|null, company?: string|null, autoFill?: boolean, queue?: any[], at: number }} */
+  /** @type {null | { url: string, draftId?: string|null, jobId?: string|null, title?: string|null, company?: string|null, autoFill?: boolean, autoApplyMode?: string, queue?: any[], at: number }} */
   pendingApply: null,
   /** tabId -> last autofill payload summary */
   tabInfo: new Map(),
+  /** Local answer-memory bank (indexed) — synced from API + captures. */
+  answerMemory: [],
+  answerMemoryIndex: Object.create(null),
 };
+
+const MEMORY_STORAGE_KEY = "answerMemoryBank";
 
 const TOKEN_TTL_MS = 50_000;
 const PENDING_TTL_MS = 15 * 60_000;
@@ -102,6 +107,8 @@ async function handleMessage(message, sender) {
       return saveAnswers(sender?.tab, message);
     case "OPEN_NEXT_APPLY":
       return openNextApply(sender?.tab);
+    case "AUTONOMOUS_CONTINUE":
+      return autonomousContinue(sender?.tab, message);
     case "CLEAR_PDF_CACHE":
       session.pdfCache.clear();
       return { ok: true };
@@ -144,6 +151,11 @@ async function setPendingApply(message) {
     title: message.title || null,
     company: message.company || null,
     autoFill: message.autoFill !== false && !!message.draftId,
+    autoApplyMode:
+      message.autoApplyMode === "assist" ||
+      message.autoApplyMode === "autonomous"
+        ? message.autoApplyMode
+        : session.pendingApply?.autoApplyMode || "off",
     queue,
     at: Date.now(),
   };
@@ -159,9 +171,73 @@ function peekNextApply() {
   return pending?.queue?.[0] || null;
 }
 
+function indexMemory(items) {
+  const index = Object.create(null);
+  for (const item of items || []) {
+    if (!item?.key || !item.value) continue;
+    index[item.key] = item;
+  }
+  return index;
+}
+
+async function loadMemoryBank() {
+  try {
+    const stored = await chrome.storage.local.get(MEMORY_STORAGE_KEY);
+    const bank = stored?.[MEMORY_STORAGE_KEY];
+    if (Array.isArray(bank?.items)) {
+      session.answerMemory = bank.items;
+      session.answerMemoryIndex = indexMemory(bank.items);
+    }
+  } catch {
+    /* ignore */
+  }
+  return session.answerMemory;
+}
+
+async function persistMemoryBank(items) {
+  const list = Array.isArray(items) ? items.slice(0, 80) : [];
+  session.answerMemory = list;
+  session.answerMemoryIndex = indexMemory(list);
+  try {
+    await chrome.storage.local.set({
+      [MEMORY_STORAGE_KEY]: {
+        items: list,
+        updatedAt: new Date().toISOString(),
+      },
+    });
+  } catch {
+    /* ignore quota */
+  }
+  return list;
+}
+
+async function mergeLocalMemory(incoming) {
+  if (!Array.isArray(incoming) || !incoming.length) return session.answerMemory;
+  const map = new Map(
+    (session.answerMemory || []).map((item) => [item.key, item]),
+  );
+  for (const item of incoming) {
+    if (!item?.key || !String(item.value || "").trim()) continue;
+    map.set(item.key, {
+      key: item.key,
+      label: String(item.label || item.key).slice(0, 200),
+      value: String(item.value).trim().slice(0, 2000),
+      kind: item.kind || "text",
+      updatedAt: item.updatedAt || new Date().toISOString(),
+    });
+  }
+  const merged = [...map.values()]
+    .sort((a, b) =>
+      String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")),
+    )
+    .slice(0, 80);
+  return persistMemoryBank(merged);
+}
+
 async function getStatus() {
   const cfg = await getConfig();
   const token = await ensureToken();
+  if (!session.answerMemory.length) await loadMemoryBank();
   return {
     ok: true,
     signedIn: !!token,
@@ -171,6 +247,7 @@ async function getStatus() {
     extensionOrigin: `chrome-extension://${chrome.runtime.id}`,
     pending: getFreshPending(),
     next: peekNextApply(),
+    memoryCount: session.answerMemory.length,
   };
 }
 
@@ -355,6 +432,22 @@ async function resolveAutofillForUrl(url, tabId) {
     Object.assign(data, preferred.data);
   }
 
+  // Keep a fast local index of remembered replies for the next autofill.
+  const remoteMemory = data?.profile?.answerMemory;
+  if (Array.isArray(remoteMemory) && remoteMemory.length) {
+    await persistMemoryBank(remoteMemory);
+  } else if (!session.answerMemory.length) {
+    await loadMemoryBank();
+  }
+  if (data?.profile) {
+    const local = session.answerMemory.length
+      ? session.answerMemory
+      : remoteMemory || [];
+    data.profile.answerMemory = local;
+    data.profile.answerMemoryIndex =
+      session.answerMemoryIndex || indexMemory(local);
+  }
+
   if (tabId != null) {
     session.tabInfo.set(tabId, data);
     try {
@@ -421,6 +514,7 @@ async function onApplyPageReady(url, tab) {
       info: data,
       fromJobNester,
       autoFill: !!(fromJobNester && pending?.autoFill && data?.draft?.draftId),
+      autoApplyMode: pending?.autoApplyMode || "off",
       next: peekNextApply(),
     };
   } catch (err) {
@@ -456,6 +550,13 @@ function buildFillPayload(data, overrides = {}) {
     .filter(Boolean);
   profile.firstName = parts[0] || profile.firstName || "";
   profile.lastName = parts.slice(1).join(" ") || profile.lastName || "";
+  // Prefer the local indexed bank when present (fast path for autofill).
+  if (session.answerMemory.length) {
+    profile.answerMemory = session.answerMemory;
+    profile.answerMemoryIndex = session.answerMemoryIndex;
+  } else if (profile.answerMemory?.length && !profile.answerMemoryIndex) {
+    profile.answerMemoryIndex = indexMemory(profile.answerMemory);
+  }
   return {
     profile,
     job: data.job,
@@ -539,31 +640,38 @@ async function bannerRegenerate(tab, note) {
 
 async function captureAndSaveAnswers(tab, company) {
   if (!tab?.id) return { ok: false, saved: 0 };
+  let answers = [];
   try {
     await ensureContentScripts(tab.id);
     const captured = await chrome.tabs.sendMessage(tab.id, {
       type: "CAPTURE_ANSWERS",
       company: company || "",
     });
-    const answers = captured?.answers || [];
+    answers = captured?.answers || [];
     if (!answers.length) return { ok: true, saved: 0 };
+    await mergeLocalMemory(answers);
     const res = await apiAction("extension.saveAnswers", {
       answers,
       company: company || "",
     });
     const data = tab.id ? session.tabInfo.get(tab.id) : null;
-    if (data?.profile && res.data?.answerMemory) {
+    const savedMemory = res.data?.answerMemory || session.answerMemory;
+    if (res.data?.answerMemory) await persistMemoryBank(res.data.answerMemory);
+    if (data?.profile) {
       session.tabInfo.set(tab.id, {
         ...data,
         profile: {
           ...data.profile,
-          answerMemory: res.data.answerMemory,
+          answerMemory: savedMemory,
+          answerMemoryIndex: indexMemory(savedMemory),
         },
       });
     }
     return { ok: true, saved: res.data?.saved || answers.length };
   } catch {
-    return { ok: false, saved: 0 };
+    // Still keep answers locally so the next form can autofill offline.
+    if (answers.length) await mergeLocalMemory(answers);
+    return { ok: false, saved: answers.length, localOnly: true };
   }
 }
 
@@ -573,21 +681,29 @@ async function saveAnswers(tab, message = {}) {
     (tab?.id && session.tabInfo.get(tab.id)?.job?.company) ||
     "";
   if (Array.isArray(message.answers) && message.answers.length) {
-    const res = await apiAction("extension.saveAnswers", {
-      answers: message.answers,
-      company,
-    });
-    const data = tab?.id ? session.tabInfo.get(tab.id) : null;
-    if (data?.profile && res.data?.answerMemory) {
-      session.tabInfo.set(tab.id, {
-        ...data,
-        profile: {
-          ...data.profile,
-          answerMemory: res.data.answerMemory,
-        },
+    await mergeLocalMemory(message.answers);
+    try {
+      const res = await apiAction("extension.saveAnswers", {
+        answers: message.answers,
+        company,
       });
+      const savedMemory = res.data?.answerMemory || session.answerMemory;
+      if (res.data?.answerMemory) await persistMemoryBank(res.data.answerMemory);
+      const data = tab?.id ? session.tabInfo.get(tab.id) : null;
+      if (data?.profile) {
+        session.tabInfo.set(tab.id, {
+          ...data,
+          profile: {
+            ...data.profile,
+            answerMemory: savedMemory,
+            answerMemoryIndex: indexMemory(savedMemory),
+          },
+        });
+      }
+      return { ok: true, saved: res.data?.saved || message.answers.length };
+    } catch {
+      return { ok: true, saved: message.answers.length, localOnly: true };
     }
-    return { ok: true, saved: res.data?.saved || message.answers.length };
   }
   return captureAndSaveAnswers(tab, company);
 }
@@ -606,17 +722,25 @@ async function markApplied(tab, message = {}) {
   }
   await captureAndSaveAnswers(tab, data?.job?.company || message.company || "");
   const confidence = message.confidence || "manual";
+  const autonomous =
+    !!message.autonomous ||
+    getFreshPending()?.autoApplyMode === "autonomous";
   const note =
     confidence === "certain"
       ? "Marked Applied after confirmation page / successful submit signal"
       : confidence === "likely"
-        ? "Marked Applied after submit/apply click (user confirmed)"
-        : "Marked Applied from JobNester extension";
+        ? autonomous
+          ? "Marked Applied by AI autonomous apply after submit"
+          : "Marked Applied after submit/apply click (user confirmed)"
+        : autonomous
+          ? "Marked Applied by AI autonomous apply"
+          : "Marked Applied from JobNester extension";
   const res = await apiAction("extension.markApplied", {
     applicationId: applicationId || undefined,
     jobId: jobId || undefined,
     draftId: data?.draft?.draftId || undefined,
     note,
+    autonomous: autonomous || undefined,
   });
   const body = res.data || {};
   if (tab?.id && data) {
@@ -678,12 +802,14 @@ async function markApplied(tab, message = {}) {
 }
 
 async function openNextApply(tab) {
+  const pending = getFreshPending();
   const next = peekNextApply();
   if (!next?.url) throw new Error("No next job ready in the apply queue.");
-  const remaining = (getFreshPending()?.queue || []).slice(1);
+  const remaining = (pending?.queue || []).slice(1);
   await setPendingApply({
     ...next,
     autoFill: true,
+    autoApplyMode: pending?.autoApplyMode || "off",
     queue: remaining,
   });
   let target = tab;
@@ -699,12 +825,64 @@ async function openNextApply(tab) {
   return { ok: true, next, remaining: remaining.length };
 }
 
-// Restore pending apply after service worker restarts.
+/**
+ * After a successful fill in autonomous mode: submit when safe, mark Applied,
+ * then open the next queued job. Pauses for captcha / leftover required fields.
+ */
+async function autonomousContinue(tab, message = {}) {
+  const pending = getFreshPending();
+  if (pending?.autoApplyMode !== "autonomous") {
+    return { ok: false, error: "Autonomous mode is not active for this queue." };
+  }
+  if (!tab?.id) throw new Error("No active apply tab.");
+  await ensureContentScripts(tab.id);
+  const remaining = Array.isArray(message.remaining) ? message.remaining : [];
+  if (remaining.length) {
+    return {
+      ok: false,
+      paused: true,
+      reason: "remaining_fields",
+      remaining,
+    };
+  }
+  const submitted = await chrome.tabs.sendMessage(tab.id, {
+    type: "ATTEMPT_SUBMIT",
+  });
+  if (!submitted?.ok) {
+    return {
+      ok: false,
+      paused: true,
+      reason: submitted?.reason || "submit_failed",
+    };
+  }
+  await new Promise((r) => setTimeout(r, 1200));
+  const marked = await markApplied(tab, {
+    confidence: "likely",
+    autonomous: true,
+    tabUrl: tab.url,
+  });
+  const next = peekNextApply();
+  if (next?.url) {
+    await openNextApply(tab);
+    return { ok: true, submitted: true, marked: true, advanced: true, next };
+  }
+  return {
+    ok: true,
+    submitted: true,
+    marked: true,
+    advanced: false,
+    next: null,
+    alreadyApplied: marked?.alreadyApplied,
+  };
+}
+
+// Restore pending apply + answer memory after service worker restarts.
 chrome.storage.session.get("pendingApply").then((stored) => {
   if (stored?.pendingApply?.url) {
     session.pendingApply = { ...stored.pendingApply, at: Date.now() };
   }
 });
+void loadMemoryBank();
 
 chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   if (info.status !== "complete" || !tab?.url) return;

@@ -149,13 +149,20 @@
     };
   }
 
-  function rememberAnswersSoon() {
-    // Learn current field answers before navigation so the next form can reuse them.
-    setTimeout(() => {
-      chrome.runtime
-        .sendMessage({ type: "SAVE_ANSWERS", tabUrl: location.href })
-        .catch(() => {});
-    }, 50);
+  function rememberAnswersNow() {
+    // Capture synchronously BEFORE navigation — delayed capture often sees an empty page.
+    const JN = window.__JOBNESTER_FILL;
+    const answers = JN?.captureAnswers ? JN.captureAnswers("") : [];
+    if (JN?.persistAnswersLocal) {
+      void JN.persistAnswersLocal("");
+    }
+    chrome.runtime
+      .sendMessage({
+        type: "SAVE_ANSWERS",
+        answers,
+        tabUrl: location.href,
+      })
+      .catch(() => {});
   }
 
   // Capture submit-like clicks without blocking the real ATS submit.
@@ -163,7 +170,7 @@
     "click",
     (event) => {
       if (!looksLikeSubmitControl(event.target)) return;
-      rememberAnswersSoon();
+      rememberAnswersNow();
       // Give the site a moment to start navigation / validation UI.
       setTimeout(() => showConfirm({ confidence: "likely" }), 600);
     },
@@ -173,11 +180,20 @@
   document.addEventListener(
     "submit",
     () => {
-      rememberAnswersSoon();
+      rememberAnswersNow();
       setTimeout(() => showConfirm({ confidence: "likely" }), 400);
     },
     true,
   );
+
+  // Learn answers as the user fills — don't wait for submit.
+  let saveTimer = null;
+  function rememberAnswersDebounced() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => rememberAnswersNow(), 800);
+  }
+  document.addEventListener("change", rememberAnswersDebounced, true);
+  document.addEventListener("blur", rememberAnswersDebounced, true);
 
   // Thank-you / confirmation URLs are higher confidence.
   if (looksLikeSuccessUrl(location.href)) {
