@@ -1554,6 +1554,12 @@ pre {
 .form-stack > .section-heading {
   margin: 4px 0 -4px;
 }
+.app-apply-queue-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
 .remembered-answers {
   list-style: none;
   margin: 0;
