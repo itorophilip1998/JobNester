@@ -27,6 +27,12 @@ export function localWebOrigins(origin = webOrigin) {
   } catch {
     /* ignore */
   }
+  for (const extra of (process.env.PUBLIC_PORTFOLIO_ORIGINS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)) {
+    out.add(extra);
+  }
   return [...out];
 }
 

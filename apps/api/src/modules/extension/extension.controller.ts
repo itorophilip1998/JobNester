@@ -6,14 +6,17 @@ import {
   NotFoundException,
   Query,
 } from "@nestjs/common";
-import type { Portfolio, Profile } from "@jobnester/core";
+import type { CareerMode, Job, Portfolio, Profile } from "@jobnester/core";
 import {
-  jobUrlIdentityKeys,
-  urlsReferToSameJob,
+  composeCoverLetter,
+  composeResume,
+  isWeakCoverLetter,
+  modes as defaultModes,
 } from "@jobnester/core";
 import { db } from "../../common/prisma.js";
 import { apiOrigin } from "../../config/index.js";
 import { AppService } from "../workspace/workspace.service.js";
+import { applyJobInclude, resolveApplyAutofill } from "./apply-match.js";
 
 function normalizeApplyUrl(raw: string) {
   try {
@@ -30,10 +33,120 @@ function normalizeApplyUrl(raw: string) {
   }
 }
 
-function numericJobIds(raw: string) {
-  return jobUrlIdentityKeys(raw)
-    .filter((key) => key.startsWith("num:"))
-    .map((key) => key.slice(4));
+function jobFromRow(job: {
+  id: string;
+  company: string;
+  title: string;
+  location: string;
+  url: string;
+  payload: unknown;
+}): Job {
+  const payload = (job.payload || {}) as Partial<Job>;
+  return {
+    id: job.id,
+    company: job.company,
+    title: job.title,
+    location: job.location,
+    url: job.url,
+    remote: !!payload.remote,
+    workplaceType: payload.workplaceType,
+    countries: payload.countries || [],
+    worldwide: !!payload.worldwide,
+    salary: payload.salary || "",
+    salaryMin: payload.salaryMin ?? null,
+    employment: payload.employment || "",
+    technologies: payload.technologies || [],
+    description: payload.description || "",
+    contactEmail: payload.contactEmail || null,
+    source: payload.source || "",
+    sourceId: payload.sourceId || "",
+    postedAt: payload.postedAt || "",
+    discoveredAt: payload.discoveredAt || "",
+    active: payload.active ?? true,
+    viewed: payload.viewed ?? false,
+    hidden: payload.hidden ?? false,
+    matches: payload.matches || {},
+  };
+}
+
+function fallbackCoverLetter(
+  name: string,
+  title: string,
+  company: string,
+  resumeText: string,
+  profile?: Profile,
+) {
+  return composeCoverLetter({
+    name: name || profile?.name || "Candidate",
+    headline: profile?.headline || "",
+    skills: profile?.skills || [],
+    evidence: profile?.evidence || [],
+    resumeText,
+    job: { title, company, description: "" },
+  });
+}
+
+async function resolveCoverLetter(opts: {
+  existing?: string;
+  job: {
+    id: string;
+    company: string;
+    title: string;
+    location: string;
+    url: string;
+    payload: unknown;
+  } | null;
+  profile: Profile;
+  modes: CareerMode[];
+  resumeText: string;
+}) {
+  const existing = (opts.existing || "").trim();
+  const jobMeta = opts.job
+    ? { title: opts.job.title, company: opts.job.company }
+    : undefined;
+  if (existing && !isWeakCoverLetter(existing, jobMeta)) return existing;
+  if (opts.job) {
+    const stored = await db.resume.findFirst({
+      where: { jobId: opts.job.id },
+      orderBy: { createdAt: "desc" },
+      select: { coverLetter: true },
+    });
+    if (
+      stored?.coverLetter?.trim() &&
+      !isWeakCoverLetter(stored.coverLetter, jobMeta)
+    )
+      return stored.coverLetter.trim();
+    try {
+      const mode = opts.modes[0] || defaultModes[0];
+      if (mode && opts.profile.confirmed && opts.profile.evidence?.length) {
+        const composed = composeResume(
+          opts.profile,
+          jobFromRow(opts.job),
+          mode,
+        ).coverLetter;
+        if (!isWeakCoverLetter(composed, jobMeta) && !opts.resumeText.trim())
+          return composed;
+        return composeCoverLetter({
+          name: opts.profile.name || "",
+          headline: opts.profile.headline || "",
+          skills: opts.profile.skills || [],
+          evidence: opts.profile.evidence || [],
+          resumeText: opts.resumeText,
+          job: jobFromRow(opts.job),
+        });
+      }
+    } catch {
+      /* fall through to resume-text letter */
+    }
+    return fallbackCoverLetter(
+      opts.profile.name || "",
+      opts.job.title,
+      opts.job.company,
+      opts.resumeText,
+      opts.profile,
+    );
+  }
+  return "";
 }
 
 function withHttps(raw: string) {
@@ -81,79 +194,53 @@ export class ExtensionController {
   constructor(@Inject(AppService) private readonly workspace: AppService) {}
 
   @Get("autofill")
-  async autofill(@Query("url") url?: string, @Query("draftId") draftId?: string) {
-    if (!url?.trim() && !draftId?.trim())
-      throw new BadRequestException("Provide url or draftId.");
+  async autofill(
+    @Query("url") url?: string,
+    @Query("draftId") draftId?: string,
+    @Query("jobId") jobId?: string,
+  ) {
+    if (!url?.trim() && !draftId?.trim() && !jobId?.trim())
+      throw new BadRequestException("Provide url, draftId, or jobId.");
 
     const owner = await this.workspace.owner();
     const profile = owner.profile as unknown as Profile;
     const portfolio = owner.portfolioDraft as unknown as Portfolio;
 
-    const jobInclude = {
-      application: true,
-      studioDrafts: { orderBy: { updatedAt: "desc" as const }, take: 8 },
-    };
-
     let job =
       url?.trim()
         ? await db.job.findFirst({
             where: { url: normalizeApplyUrl(url) },
-            include: jobInclude,
+            include: applyJobInclude,
           })
         : null;
-
-    if (!job && url?.trim()) {
-      const ids = numericJobIds(url);
-      const idFilters = ids.flatMap((id) => [
-        { url: { contains: id } },
-        { studioDrafts: { some: { jdUrl: { contains: id } } } },
-      ]);
-      const candidates = await db.job.findMany({
-        where: {
-          active: true,
-          ...(idFilters.length ? { OR: idFilters } : {}),
-        },
-        include: jobInclude,
-        orderBy: { updatedAt: "desc" },
-        take: idFilters.length ? 50 : 200,
-      });
-      job =
-        candidates.find(
-          (row) =>
-            urlsReferToSameJob(row.url, url) ||
-            row.studioDrafts.some((d) => urlsReferToSameJob(d.jdUrl, url)),
-        ) || null;
-    }
-
     let draft = draftId?.trim()
       ? await db.studioDraft.findUnique({ where: { id: draftId.trim() } })
       : null;
 
-    if (!draft && job?.studioDrafts?.length) draft = job.studioDrafts[0];
-
-    // Last resort: draft saved against a listing URL while the tab is on apply.
-    if (!draft && !job && url?.trim()) {
-      const ids = numericJobIds(url);
-      const drafts = await db.studioDraft.findMany({
-        where: ids.length
-          ? { OR: ids.map((id) => ({ jdUrl: { contains: id } })) }
-          : undefined,
-        orderBy: { updatedAt: "desc" },
-        take: 40,
+    if (url?.trim() || jobId?.trim()) {
+      const resolved = await resolveApplyAutofill({
+        url: url?.trim() ? normalizeApplyUrl(url) : "",
+        draftId: draftId?.trim() || undefined,
+        jobId: jobId?.trim() || undefined,
+        workspace: this.workspace,
+        profile,
+        modes: (owner.modes as unknown as CareerMode[]) || [],
+        portfolio,
       });
-      draft =
-        drafts.find((row) => urlsReferToSameJob(row.jdUrl, url)) || null;
-      if (draft?.jobId) {
-        job = await db.job.findUnique({
-          where: { id: draft.jobId },
-          include: jobInclude,
-        });
-      }
+      job = resolved.job || job;
+      draft = resolved.draft || draft;
+    } else if (draft?.jobId) {
+      job = await db.job.findUnique({
+        where: { id: draft.jobId },
+        include: applyJobInclude,
+      });
     }
+
+    if (!draft && job?.studioDrafts?.length) draft = job.studioDrafts[0];
 
     if (!draft && !job)
       throw new NotFoundException(
-        "No saved job matches this apply URL. Save the role in Discover first, or open a Studio draft.",
+        "Could not match this apply URL to a job. Open a Greenhouse, Lever, or Ashby apply page and try again.",
       );
 
     const emailDraft = job?.application?.emailDraft as
@@ -204,6 +291,35 @@ export class ExtensionController {
         ? companyPattern.test(historyHay)
         : null;
 
+    const coverLetter = await resolveCoverLetter({
+      existing: emailDraft?.coverLetter || "",
+      job,
+      profile,
+      modes: (owner.modes as unknown as CareerMode[]) || [],
+      resumeText: draft?.plainText || library?.plainText || "",
+    });
+
+    if (
+      job?.application &&
+      coverLetter &&
+      (isWeakCoverLetter(emailDraft?.coverLetter || "", {
+        title: job.title,
+        company: job.company,
+      }) ||
+        !emailDraft?.coverLetter?.trim())
+    ) {
+      await db.application.update({
+        where: { id: job.application.id },
+        data: {
+          emailDraft: {
+            subject: emailDraft?.subject || "",
+            body: emailDraft?.body || "",
+            coverLetter,
+          },
+        },
+      });
+    }
+
     return {
       profile: {
         name,
@@ -220,6 +336,7 @@ export class ExtensionController {
         country,
         previouslyWorkedAtCompany,
         needsSponsorship: profile.needsSponsorship ?? null,
+        usWorkAuthorized: profile.usWorkAuthorized ?? null,
         answerMemory: (profile.answerMemory || []).map((item) => ({
           key: item.key,
           label: item.label,
@@ -250,15 +367,24 @@ export class ExtensionController {
             location: job.location,
           }
         : null,
+      coverLetter,
       application: job?.application
         ? {
             id: job.application.id,
             stage: job.application.stage,
-            coverLetter: emailDraft?.coverLetter || "",
+            coverLetter,
             emailSubject: emailDraft?.subject || "",
             emailBody: emailDraft?.body || "",
           }
-        : null,
+        : coverLetter
+          ? {
+              id: "",
+              stage: "Saved",
+              coverLetter,
+              emailSubject: "",
+              emailBody: "",
+            }
+          : null,
       draft: draft
         ? {
             draftId: draft.id,

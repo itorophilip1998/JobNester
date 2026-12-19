@@ -71,11 +71,20 @@ import {
   boardsNotIn,
   humanizeBoard,
   isAggregatorHost,
+  isSearchableAggregatorHost,
+  extractCareerUrls,
   parseBoardUrl,
+  parseSearchSource,
   toCrawlSource,
   uniqueBoards,
   type BoardSpec,
 } from "../../boards/board-sources.js";
+import { resolveCareerBoard } from "../../boards/career-resolve.js";
+import { findJobIdForResume, refitDraftResume } from "./job-fit.js";
+import {
+  findJobsByCompanyTitle,
+  findSavedJobForApplyUrl,
+} from "../extension/apply-match.js";
 
 function assetIdFromUrl(url: string) {
   const m = String(url || "").match(/\/api\/public\/assets\/([a-f0-9-]{36})/i);
@@ -516,6 +525,13 @@ const schemas: Record<string, z.ZodType> = {
     location: z.string().max(200).default("Not specified"),
     description: z.string().min(10).max(50000),
   }),
+  "application.log": z.object({
+    url: httpUrl,
+    company: short,
+    title: short,
+    location: z.string().max(200).default("Not specified"),
+    appliedAt: z.string().trim().max(40).optional(),
+  }),
   "discovery.search": z.object({
     title: z.string().trim().min(1).max(200).default("Fullstack Engineer"),
     workplace: z.enum(["remote", "hybrid", "onsite"]).default("remote"),
@@ -536,6 +552,7 @@ const schemas: Record<string, z.ZodType> = {
     postedWithin: postedWithin.default("7d"),
     modeId: id.optional(),
     sourceIds: z.array(id).max(120).optional(),
+    jobUrl: z.string().trim().max(2000).optional().default(""),
   }),
   "discovery.keep": z.object({
     jobs: z.array(discoveryPosting).min(1).max(DISCOVER_STUDIO_BATCH_LIMIT),
@@ -669,7 +686,7 @@ const schemas: Record<string, z.ZodType> = {
       company: z.string().trim().max(200).default(""),
       provider: z.preprocess(
         (v) => (v === "" || v == null ? undefined : v),
-        z.enum(["greenhouse", "lever", "ashby"]).optional(),
+        z.enum(["greenhouse", "lever", "ashby", "linkedin", "indeed", "jobright"]).optional(),
       ),
       board: z.string().trim().max(500).default(""),
       url: z.string().trim().max(2000).default(""),
@@ -739,6 +756,7 @@ const schemas: Record<string, z.ZodType> = {
     applicationId: id.optional(),
     jobId: id.optional(),
     draftId: id.optional(),
+    url: z.string().trim().max(2000).optional(),
     note: z.string().trim().max(500).optional(),
     autonomous: z.boolean().optional(),
   }),
@@ -1282,7 +1300,7 @@ export class AppService {
           o.profile as unknown as Profile,
           o.modes as unknown as CareerMode[],
         );
-        await db.job.create({
+        const created = await db.job.create({
           data: {
             company: d.company,
             title: d.title,
@@ -1292,6 +1310,101 @@ export class AppService {
             payload: json(payload),
           },
         });
+        await db.application.create({
+          data: {
+            jobId: created.id,
+            stage: "Saved",
+            events: {
+              create: {
+                type: "saved",
+                note: "Saved from a manual job import",
+              },
+            },
+          },
+        });
+        break;
+      }
+      case "application.log": {
+        const url = canonicalUrl(d.url);
+        const appliedAt = d.appliedAt ? new Date(d.appliedAt) : new Date();
+        if (Number.isNaN(appliedAt.getTime()))
+          throw new BadRequestException("Enter the date and time you applied.");
+        let job = await db.job.findUnique({ where: { url } });
+        if (!job) {
+          const now = new Date().toISOString();
+          const payload = matchAll(
+            {
+              id: "",
+              company: d.company,
+              title: d.title,
+              location: d.location || "Not specified",
+              url,
+              remote: false,
+              workplaceType: "onsite",
+              countries: [],
+              worldwide: false,
+              salary: "Not disclosed",
+              salaryMin: null,
+              employment: "Not specified",
+              technologies: [],
+              description: `${d.title} at ${d.company}. Logged from a manual application.`,
+              source: "Manual",
+              sourceId: crypto.randomUUID(),
+              postedAt: now,
+              discoveredAt: now,
+              active: true,
+              viewed: true,
+              hidden: false,
+              matches: {},
+            },
+            o.profile as unknown as Profile,
+            o.modes as unknown as CareerMode[],
+          );
+          job = await db.job.create({
+            data: {
+              company: d.company,
+              title: d.title,
+              location: payload.location,
+              url,
+              fingerprint: fingerprint(payload),
+              payload: json(payload),
+              viewed: true,
+            },
+          });
+        }
+        const existing = await db.application.findUnique({
+          where: { jobId: job.id },
+        });
+        if (existing?.appliedAt && existing.stage === "Applied") break;
+        if (existing) {
+          await db.application.update({
+            where: { id: existing.id },
+            data: {
+              stage: "Applied",
+              appliedAt: existing.appliedAt || appliedAt,
+              events: {
+                create: {
+                  type: "applied",
+                  note: "Logged from a manual application",
+                },
+              },
+            },
+          });
+        } else {
+          await db.application.create({
+            data: {
+              jobId: job.id,
+              stage: "Applied",
+              appliedAt,
+              events: {
+                create: {
+                  type: "applied",
+                  note: "Logged from a manual application",
+                },
+              },
+            },
+          });
+        }
         break;
       }
       case "extension.saveAnswers": {
@@ -1301,10 +1414,10 @@ export class AppService {
         for (const row of d.answers || []) {
           const label = String(row.label || "").trim();
           const value = String(row.value || "").trim();
-          if (!label || !value) continue;
+          if (!label || !value || /^select\b/i.test(value)) continue;
           const key =
-            String(row.key || "").trim() ||
-            answerMemoryKey(label, d.company || "");
+            answerMemoryKey(label, d.company || "") ||
+            String(row.key || "").trim();
           if (!key) continue;
           incoming.push({
             key,
@@ -1351,6 +1464,24 @@ export class AppService {
         if (!app && d.jobId) {
           app = await db.application.findUnique({ where: { jobId: d.jobId } });
         }
+        if (!app && d.url?.trim()) {
+          const matched = await findSavedJobForApplyUrl(d.url.trim());
+          if (matched?.application) app = matched.application;
+          else if (matched) {
+            app = await db.application.create({
+              data: {
+                jobId: matched.id,
+                stage: "Saved",
+                events: {
+                  create: {
+                    type: "status",
+                    note: "Created from Chrome apply extension",
+                  },
+                },
+              },
+            });
+          }
+        }
         if (!app && d.jobId) {
           app = await db.application.create({
             data: {
@@ -1369,31 +1500,58 @@ export class AppService {
           throw new BadRequestException(
             "Save this job in JobNester before marking it Applied.",
           );
-        if (app.stage === "Applied" && app.appliedAt) {
-          return {
-            applicationId: app.id,
-            stage: "Applied",
-            alreadyApplied: true,
-          };
-        }
         const draftNote = d.draftId ? ` · Studio draft ${d.draftId}` : "";
         const note =
           d.note?.trim() ||
           `Marked Applied via Chrome extension${draftNote}`;
-        const updated = await db.application.update({
-          where: { id: app.id },
-          data: {
-            stage: "Applied",
-            appliedAt: app.appliedAt || new Date(),
-            events: {
-              create: {
-                type: "status",
-                note,
+        const appliedAt = app.appliedAt || new Date();
+        const alreadyApplied = app.stage === "Applied" && !!app.appliedAt;
+        const updated = alreadyApplied
+          ? app
+          : await db.application.update({
+              where: { id: app.id },
+              data: {
+                stage: "Applied",
+                appliedAt,
+                events: {
+                  create: {
+                    type: "status",
+                    note,
+                  },
+                },
               },
-            },
-          },
-        });
-        if (d.autonomous) {
+            });
+        const markedJob = await db.job.findUnique({ where: { id: updated.jobId } });
+        if (markedJob) {
+          const siblings = await findJobsByCompanyTitle(
+            markedJob.company,
+            markedJob.title,
+            markedJob.location,
+          );
+          for (const sibling of siblings) {
+            if (!sibling.application || sibling.application.id === updated.id)
+              continue;
+            if (
+              sibling.application.stage === "Applied" &&
+              sibling.application.appliedAt
+            )
+              continue;
+            await db.application.update({
+              where: { id: sibling.application.id },
+              data: {
+                stage: "Applied",
+                appliedAt: sibling.application.appliedAt || appliedAt,
+                events: {
+                  create: {
+                    type: "status",
+                    note: `${note} · matched ${markedJob.company} listing`,
+                  },
+                },
+              },
+            });
+          }
+        }
+        if (d.autonomous && !alreadyApplied) {
           const settings = o.settings as unknown as Settings;
           const today = new Date().toISOString().slice(0, 10);
           const sameDay = settings.autoApplyCountDate === today;
@@ -1409,8 +1567,9 @@ export class AppService {
         }
         return {
           applicationId: updated.id,
-          stage: updated.stage,
-          alreadyApplied: false,
+          jobId: updated.jobId,
+          stage: "Applied",
+          alreadyApplied,
         };
       }
       case "autoApply.buildQueue": {
@@ -1853,7 +2012,7 @@ export class AppService {
             sources: [],
             note:
               resolved.note ||
-              "Could not turn that into a crawlable employer source. Try a Greenhouse, Lever, or Ashby board URL.",
+              "Could not turn that into a crawlable source. Try Jobright, LinkedIn, Indeed, or a Greenhouse, Lever, or Ashby board URL.",
             method: resolved.method || "error",
           };
         }
@@ -2282,9 +2441,11 @@ export class AppService {
             `Revamped ATS coverage to ${atsFit.score}%`,
           ];
         }
+        const jobId = await findJobIdForResume({ jdUrl });
         const draft = await db.studioDraft.create({
           data: {
             libraryResumeId: library.id,
+            jobId: jobId || null,
             name: `${library.name} · tailored`,
             jdUrl,
             jdText,
@@ -2293,6 +2454,7 @@ export class AppService {
             structuredJson: json(enriched),
           },
         });
+        await refitDraftResume(draft, plainText).catch(() => undefined);
         return {
           draft: mapStudioDraft(draft),
           method,
@@ -2344,6 +2506,7 @@ export class AppService {
           draft.jdText || "",
           boldTerms,
         );
+        await refitDraftResume(updated, mapped.plainText).catch(() => undefined);
         return { draft: mapped, atsFit };
       }
       case "studio.editChat": {
@@ -2423,6 +2586,7 @@ export class AppService {
           draft.jdText || "",
           boldTerms,
         );
+        await refitDraftResume(updated, mapped.plainText).catch(() => undefined);
         return { draft: mapped, reply, method, atsFit };
       }
       case "scan": {
@@ -2515,6 +2679,8 @@ export class AppService {
         const existingJobs = await db.job.findMany({
           select: {
             url: true,
+            company: true,
+            title: true,
             fingerprint: true,
             payload: true,
             application: {
@@ -2533,17 +2699,18 @@ export class AppService {
             return `${p.source}:${p.sourceId}`;
           }),
         );
-        const appliedUrls = new Set(
-          existingJobs
-            .filter((j) => j.application?.stage === "Applied")
-            .map((j) => j.url),
+        const appliedRows = existingJobs.filter(
+          (j) => j.application?.stage === "Applied",
         );
+        const appliedUrls = new Set(appliedRows.map((j) => j.url));
         const appliedFingerprints = new Set(
-          existingJobs
-            .filter((j) => j.application?.stage === "Applied")
-            .map((j) => j.fingerprint)
-            .filter(Boolean),
+          appliedRows.map((j) => j.fingerprint).filter(Boolean),
         );
+        const appliedJobs = appliedRows.map((j) => ({
+          company: j.company,
+          title: j.title,
+          url: j.url,
+        }));
         const profile = o.profile as unknown as Profile;
         const modes = o.modes as unknown as CareerMode[];
         const batchLimit = clampDailyTarget(settings.dailyTarget);
@@ -2562,7 +2729,19 @@ export class AppService {
           existingFingerprints,
           appliedUrls,
           appliedFingerprints,
+          appliedJobs,
           resultLimit: batchLimit,
+          jobUrl:
+            d.jobUrl ||
+            extractCareerUrls(d.prompt || "").find(Boolean) ||
+            "",
+          resolveBoard: async (url) => {
+            const resolved = await resolveCareerBoard(url);
+            const source = resolved?.sources[0];
+            return source
+              ? { provider: source.provider, board: source.board }
+              : parseBoardUrl(url);
+          },
         });
         const savedJobs = await db.job.findMany({
           where: { url: { in: result.jobs.map((job) => canonicalUrl(job.url)) } },
@@ -2584,26 +2763,29 @@ export class AppService {
         const jobsByFingerprint = new Map(
           savedJobs.map((job) => [job.fingerprint, job]),
         );
-        const jobs = result.jobs.map((job) => {
-          const saved =
-            jobsByUrl.get(canonicalUrl(job.url)) ||
-            jobsByFingerprint.get(fingerprint(job));
-          const stage =
-            saved?.application?.stage ||
-            job.stage ||
-            (saved?.application ? "Saved" : null);
-          return {
-            ...job,
-            id: saved?.id || job.id,
-            alreadySaved: !!saved?.application || !!job.alreadySaved,
-            stage,
-            appliedAt: saved?.application?.appliedAt?.toISOString?.()
-              || saved?.application?.appliedAt
-              || job.appliedAt
-              || null,
-            studioDraftId: saved?.studioDrafts[0]?.id,
-          };
-        });
+        const jobs = result.jobs
+          .map((job) => {
+            const saved =
+              jobsByUrl.get(canonicalUrl(job.url)) ||
+              jobsByFingerprint.get(fingerprint(job));
+            const stage =
+              saved?.application?.stage ||
+              job.stage ||
+              (saved?.application ? "Saved" : null);
+            return {
+              ...job,
+              id: saved?.id || job.id,
+              alreadySaved: !!saved?.application || !!job.alreadySaved,
+              stage,
+              appliedAt:
+                saved?.application?.appliedAt?.toISOString?.() ||
+                saved?.application?.appliedAt ||
+                job.appliedAt ||
+                null,
+              studioDraftId: saved?.studioDrafts[0]?.id,
+            };
+          })
+          .filter((job) => job.stage !== "Applied");
         await db.auditLog.create({
           data: {
             action: "discovery.crawl",
@@ -2612,6 +2794,8 @@ export class AppService {
               workplace,
               crawled: result.crawled,
               cleaned: result.cleaned,
+              siteTotal: result.siteTotal,
+              skippedApplied: result.skippedApplied,
               returned: result.jobs.length,
               seededSources,
               expandedSources: expanded.length,
@@ -2625,6 +2809,9 @@ export class AppService {
           workplace,
           crawled: result.crawled,
           cleaned: result.cleaned,
+          siteTotal: result.siteTotal,
+          skippedApplied: result.skippedApplied,
+          sourceStats: result.sourceStats,
           jobs,
           sourceErrors: result.sourceErrors,
           seededSources,
@@ -2920,6 +3107,22 @@ export class AppService {
         method: "parsed" as const,
       };
     }
+    const search = parseSearchSource(url);
+    if (search) {
+      return {
+        sources: [search],
+        note: `Added ${search.company}. Search uses your Discover title and fetches matching jobs.`,
+        method: "parsed" as const,
+      };
+    }
+    const career = await resolveCareerBoard(url);
+    if (career?.sources.length) {
+      return {
+        sources: career.sources,
+        note: career.note,
+        method: career.method,
+      };
+    }
     let aggregatorHost = "";
     try {
       aggregatorHost = new URL(
@@ -2928,13 +3131,17 @@ export class AppService {
     } catch {
       aggregatorHost = "";
     }
-    if (aggregatorHost && isAggregatorHost(aggregatorHost)) {
+    if (
+      aggregatorHost &&
+      isAggregatorHost(aggregatorHost) &&
+      !isSearchableAggregatorHost(aggregatorHost)
+    ) {
       const brand = humanizeBoard(aggregatorHost.split(".")[0] || "that site");
       return {
         sources: [] as BoardSpec[],
         note:
           `Recognized ${brand} from the URL — JobNester can’t crawl ${brand} job feeds. ` +
-          "Open a role on that site, then paste the company’s Greenhouse, Lever, or Ashby apply link instead.",
+          "Paste LinkedIn, Indeed, Jobright, or the company’s Greenhouse, Lever, or Ashby apply link instead.",
         method: "unsupported",
       };
     }
@@ -3004,7 +3211,7 @@ export class AppService {
   async resolveSourceSpecs(input: {
     url: string;
     board: string;
-    provider?: "greenhouse" | "lever" | "ashby";
+    provider?: "greenhouse" | "lever" | "ashby" | "linkedin" | "indeed" | "jobright";
     company: string;
     title?: string;
   }) {
