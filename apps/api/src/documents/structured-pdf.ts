@@ -4,65 +4,65 @@ import { resumeLayout, runText, type ResumeBlock } from "./resume-layout.js";
 
 const styles = {
   title: {
-    size: 18,
+    size: 17,
     before: 0,
-    after: 3,
+    after: 4,
     color: "#0f172a",
     bold: true,
     align: "center" as const,
   },
   subtitle: {
-    size: 10.5,
+    size: 10,
     before: 0,
-    after: 5,
-    color: "#1e293b",
+    after: 6,
+    color: "#334155",
     bold: true,
     align: "center" as const,
   },
   contact: {
-    size: 9,
+    size: 8.5,
     before: 0,
-    after: 1.5,
-    color: "#475569",
+    after: 2,
+    color: "#64748b",
     bold: false,
     align: "center" as const,
   },
   heading: {
-    size: 10.5,
-    before: 14,
-    after: 6,
+    size: 10,
+    before: 16,
+    after: 7,
     color: "#0f172a",
     bold: true,
     align: "left" as const,
   },
   role: {
-    size: 10.5,
-    before: 9,
-    after: 1.5,
+    size: 10,
+    before: 11,
+    after: 2,
     color: "#0f172a",
     bold: true,
     align: "left" as const,
   },
   employer: {
-    size: 9.5,
+    size: 9,
     before: 0,
-    after: 3.5,
+    after: 4,
     color: "#475569",
     bold: false,
     align: "left" as const,
   },
   body: {
-    size: 10,
+    size: 9.5,
     before: 0,
-    after: 3.5,
+    after: 5,
     color: "#1f2937",
     bold: false,
     align: "left" as const,
   },
   list: {
-    size: 10,
+    size: 9.5,
     before: 0,
-    after: 2.5,
+    after: 3.25,
     color: "#1f2937",
     bold: false,
     align: "left" as const,
@@ -84,7 +84,7 @@ export function renderStructuredPdfkit(doc: StructuredResume): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const pdf = new PDFDocument({
       size: "LETTER",
-      margins: { top: 40, bottom: 40, left: 48, right: 48 },
+      margins: { top: 44, bottom: 44, left: 50, right: 50 },
       info: {
         Title: blocks[0]?.kind === "title" ? runText(blocks[0].runs) : "Resume",
         Author: "JobNester Resume Studio",
@@ -98,7 +98,7 @@ export function renderStructuredPdfkit(doc: StructuredResume): Promise<Buffer> {
     const left = pdf.page.margins.left;
     const width = pdf.page.width - left - pdf.page.margins.right;
     const font = (bold: boolean) => (bold ? "Helvetica-Bold" : "Helvetica");
-    const lineGap = 1.8;
+    const lineGap = 2.4;
 
     const writeRuns = (
       runs: { text: string; bold?: boolean }[],
@@ -220,16 +220,16 @@ export function renderStructuredPdfkit(doc: StructuredResume): Promise<Buffer> {
       }
 
       if (block.kind === "heading") {
-        const y = pdf.y + 2;
+        const y = pdf.y + 3;
         pdf
           .save()
           .strokeColor("#0f172a")
-          .lineWidth(1.15)
+          .lineWidth(1)
           .moveTo(left, y)
           .lineTo(left + width, y)
           .stroke()
           .restore();
-        pdf.y = y + 4;
+        pdf.y = y + 6;
       }
 
       pdf.y += style.after;
