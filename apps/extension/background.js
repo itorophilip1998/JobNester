@@ -9,15 +9,19 @@ const session = {
   pendingApply: null,
   /** tabId -> last autofill payload summary */
   tabInfo: new Map(),
+  /** tabId -> JobNester job opened from a listing or apply link */
+  applyTabs: new Map(),
   /** Local answer-memory bank (indexed) — synced from API + captures. */
   answerMemory: [],
   answerMemoryIndex: Object.create(null),
 };
 
 const MEMORY_STORAGE_KEY = "answerMemoryBank";
+const TOKEN_STORAGE_KEY = "clerkSessionToken";
 
 const TOKEN_TTL_MS = 50_000;
 const PENDING_TTL_MS = 15 * 60_000;
+let tokenRefresh = null;
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   handleMessage(message, sender)
@@ -56,19 +60,60 @@ chrome.runtime.onMessageExternal.addListener((message, _sender, sendResponse) =>
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   session.tabInfo.delete(tabId);
+  session.applyTabs.delete(tabId);
+});
+
+function isJobNesterTabUrl(url) {
+  try {
+    const host = new URL(String(url || "")).hostname.replace(/^www\./i, "");
+    return host === "localhost" || host === "127.0.0.1";
+  } catch {
+    return false;
+  }
+}
+
+function bindPendingToTab(tabId, url) {
+  const pending = getFreshPending();
+  if (!tabId || !pending) return null;
+  if (url && isJobNesterTabUrl(url)) return session.applyTabs.get(tabId) || null;
+  const existing = session.applyTabs.get(tabId);
+  if (existing && Date.now() - existing.at <= PENDING_TTL_MS) return existing;
+  if (!pending.jobId && !pending.draftId) return null;
+  const bound = {
+    jobId: pending.jobId || null,
+    draftId: pending.draftId || null,
+    title: pending.title || null,
+    company: pending.company || null,
+    sourceUrl: pending.url || "",
+    at: pending.at,
+  };
+  session.applyTabs.set(tabId, bound);
+  return bound;
+}
+
+chrome.tabs.onCreated.addListener((tab) => {
+  if (tab?.id) bindPendingToTab(tab.id, tab.pendingUrl || tab.url || "");
+});
+
+chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
+  if (info.status !== "loading" && !info.url) return;
+  const url = tab?.url || info.url || "";
+  if (session.applyTabs.has(tabId)) return;
+  const pending = getFreshPending();
+  if (pending && url && urlsLooselyMatchSafe(pending.url, url)) {
+    bindPendingToTab(tabId, url);
+  }
 });
 
 async function handleMessage(message, sender) {
   switch (message?.type) {
     case "CACHE_TOKEN":
-      if (message.token) {
-        session.token = message.token;
-        session.tokenAt = Date.now();
-      }
+      if (message.token) await persistToken(message.token);
       return { ok: true };
     case "PENDING_APPLY":
       return setPendingApply(message);
     case "GET_PENDING_APPLY":
+      await restorePendingApply();
       return {
         ok: true,
         pending: getFreshPending(),
@@ -78,8 +123,18 @@ async function handleMessage(message, sender) {
       };
     case "GET_STATUS":
       return getStatus();
-    case "FETCH_AUTOFILL":
-      return fetchAutofill(message.url, message.draftId);
+    case "FETCH_AUTOFILL": {
+      const [active] = sender?.tab?.id
+        ? [sender.tab]
+        : await chrome.tabs.query({ active: true, currentWindow: true });
+      const data = await resolveAutofillForUrl(
+        message.url,
+        active?.id,
+        message.draftId,
+        message.jobId,
+      );
+      return { ok: true, data };
+    }
     case "FETCH_PDF":
       return fetchPdf(message.draftId, message.pdfUrl);
     case "DOWNLOAD_PDF":
@@ -130,6 +185,34 @@ function getFreshPending() {
     return null;
   }
   return session.pendingApply;
+}
+
+async function restorePendingApply() {
+  if (getFreshPending()) return session.pendingApply;
+  try {
+    const stored = await chrome.storage.session.get("pendingApply");
+    if (stored?.pendingApply) session.pendingApply = stored.pendingApply;
+  } catch {
+    /* session storage may be unavailable */
+  }
+  return getFreshPending();
+}
+
+function urlsLooselyMatchSafe(a, b) {
+  try {
+    return urlsLooselyMatch(a, b);
+  } catch {
+    return false;
+  }
+}
+
+function applyContextForTab(tabId, url) {
+  const bound = tabId != null ? session.applyTabs.get(tabId) : null;
+  if (bound && Date.now() - bound.at <= PENDING_TTL_MS) return bound;
+  const pending = getFreshPending();
+  if (!pending) return null;
+  if (!url || urlsLooselyMatchSafe(pending.url, url)) return pending;
+  return null;
 }
 
 async function setPendingApply(message) {
@@ -251,9 +334,57 @@ async function getStatus() {
   };
 }
 
-async function ensureToken(force = false) {
-  if (!force && session.token && Date.now() - session.tokenAt < TOKEN_TTL_MS)
-    return session.token;
+function jwtStillFresh(token) {
+  try {
+    const payload = JSON.parse(
+      atob(String(token).split(".")[1].replace(/-/g, "+").replace(/_/g, "/")),
+    );
+    return Number(payload.exp) * 1000 > Date.now() + 8_000;
+  } catch {
+    return false;
+  }
+}
+
+async function persistToken(token) {
+  if (!token) return;
+  session.token = token;
+  session.tokenAt = Date.now();
+  await chrome.storage.session.set({
+    [TOKEN_STORAGE_KEY]: { token, at: session.tokenAt },
+  });
+}
+
+async function restorePersistedToken() {
+  if (session.token && jwtStillFresh(session.token)) return session.token;
+  const stored = await chrome.storage.session.get(TOKEN_STORAGE_KEY);
+  const token = stored?.[TOKEN_STORAGE_KEY]?.token;
+  if (token && jwtStillFresh(token)) {
+    session.token = token;
+    session.tokenAt = stored[TOKEN_STORAGE_KEY].at || Date.now();
+    return token;
+  }
+  return null;
+}
+
+async function tokenFromCookies() {
+  const { webOrigin } = await getConfig();
+  for (const origin of webOriginVariants(webOrigin)) {
+    try {
+      const cookies = await chrome.cookies.getAll({ url: origin });
+      const sessionCookie = cookies.find(
+        (cookie) =>
+          cookie.name === "__session" || cookie.name.startsWith("__session_"),
+      );
+      if (sessionCookie?.value && jwtStillFresh(sessionCookie.value))
+        return sessionCookie.value;
+    } catch {
+      /* cookies permission may still be pending after reload */
+    }
+  }
+  return null;
+}
+
+async function tokenFromJobNesterTabs() {
   const { webOrigin } = await getConfig();
   const patterns = webOriginVariants(webOrigin).flatMap((origin) => [
     `${origin}/*`,
@@ -261,30 +392,123 @@ async function ensureToken(force = false) {
   const tabs = await chrome.tabs.query({ url: patterns });
   for (const tab of tabs) {
     if (!tab.id) continue;
-    try {
-      let res = await chrome.tabs.sendMessage(tab.id, {
+    const token = await tokenFromTab(tab.id);
+    if (token) return token;
+  }
+  return null;
+}
+
+async function tokenFromTab(tabId) {
+  try {
+    let res = await chrome.tabs.sendMessage(tabId, {
+      type: "GET_CLERK_TOKEN",
+    });
+    if (!res?.token) {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        files: ["bridge.js"],
+      });
+      res = await chrome.tabs.sendMessage(tabId, {
         type: "GET_CLERK_TOKEN",
       });
-      if (!res?.token) {
-        await chrome.scripting.executeScript({
-          target: { tabId: tab.id },
-          files: ["bridge.js"],
-        });
-        res = await chrome.tabs.sendMessage(tab.id, {
-          type: "GET_CLERK_TOKEN",
-        });
-      }
-      if (res?.token) {
-        session.token = res.token;
-        session.tokenAt = Date.now();
-        return session.token;
-      }
-    } catch {
-      /* tab may not have bridge yet */
     }
+    return res?.token || null;
+  } catch {
+    return null;
   }
-  if (!force && session.token && Date.now() - session.tokenAt < TOKEN_TTL_MS)
-    return session.token;
+}
+
+function waitForTabComplete(tabId, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      resolve(false);
+    }, timeoutMs);
+    function onUpdated(id, info) {
+      if (id !== tabId || info.status !== "complete") return;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      resolve(true);
+    }
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.get(tabId).then((tab) => {
+      if (tab?.status === "complete") {
+        clearTimeout(timer);
+        chrome.tabs.onUpdated.removeListener(onUpdated);
+        resolve(true);
+      }
+    }).catch(() => {
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      resolve(false);
+    });
+  });
+}
+
+async function refreshTokenFromWebApp() {
+  if (tokenRefresh) return tokenRefresh;
+  tokenRefresh = (async () => {
+    const fromTabs = await tokenFromJobNesterTabs();
+    if (fromTabs) return fromTabs;
+    const { webOrigin } = await getConfig();
+    let createdId = null;
+    try {
+      const tab = await chrome.tabs.create({
+        url: `${webOrigin}/jobs`,
+        active: false,
+      });
+      createdId = tab.id || null;
+      if (!createdId) return null;
+      await waitForTabComplete(createdId);
+      for (let i = 0; i < 8; i++) {
+        const token = await tokenFromTab(createdId);
+        if (token) return token;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+      return (await tokenFromCookies()) || null;
+    } catch {
+      return null;
+    } finally {
+      if (createdId) {
+        try {
+          await chrome.tabs.remove(createdId);
+        } catch {
+          /* tab may already be closed */
+        }
+      }
+    }
+  })().finally(() => {
+    tokenRefresh = null;
+  });
+  return tokenRefresh;
+}
+
+async function ensureToken(force = false) {
+  if (!force) {
+    const restored = await restorePersistedToken();
+    if (restored) return restored;
+  } else {
+    session.token = null;
+    session.tokenAt = 0;
+  }
+
+  const fromTabs = await tokenFromJobNesterTabs();
+  if (fromTabs) {
+    await persistToken(fromTabs);
+    return fromTabs;
+  }
+
+  const fromCookies = await tokenFromCookies();
+  if (fromCookies) {
+    await persistToken(fromCookies);
+    return fromCookies;
+  }
+
+  const refreshed = await refreshTokenFromWebApp();
+  if (refreshed) {
+    await persistToken(refreshed);
+    return refreshed;
+  }
   return null;
 }
 
@@ -318,6 +542,7 @@ async function apiFetch(path, init = {}, retried = false) {
   if (res.status === 401) {
     session.token = null;
     session.tokenAt = 0;
+    await chrome.storage.session.remove(TOKEN_STORAGE_KEY);
     if (!retried) {
       const fresh = await ensureToken(true);
       if (fresh) return apiFetch(path, init, true);
@@ -332,10 +557,11 @@ async function apiFetch(path, init = {}, retried = false) {
   return res;
 }
 
-async function fetchAutofill(url, draftId) {
+async function fetchAutofill(url, draftId, jobId) {
   const params = new URLSearchParams();
   if (url) params.set("url", url);
   if (draftId) params.set("draftId", draftId);
+  if (jobId) params.set("jobId", jobId);
   const res = await apiFetch(`/api/extension/autofill?${params}`);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -405,16 +631,26 @@ function jobUrlIdentityKeys(raw) {
       const id = String(value || "").trim();
       if (/^\d{5,}$/.test(id)) keys.add(`num:${id}`);
     };
+    const greenhouse = /(?:^|\.)greenhouse\.io$/i.test(host);
     for (const [key, value] of u.searchParams.entries()) {
-      if (/^(id|job_?id|gh_jid|jid|lid|requisition_?id)$/i.test(key)) addNum(value);
+      if (
+        /^(id|job_?id|gh_jid|jid|lid|requisition_?id)$/i.test(key) ||
+        (greenhouse && /^token$/i.test(key))
+      )
+        addNum(value);
+      if (/^jr_id$/i.test(key) && String(value || "").trim())
+        keys.add(`slug:${String(value).trim().toLowerCase()}`);
     }
     for (const pattern of [
       /\/jobs\/(\d{5,})(?:\/|$)/i,
       /\/listing\/(\d{5,})(?:\/|$)/i,
       /\/job\/(\d{5,})(?:\/|$)/i,
+      /\/jobs\/info\/([a-z0-9]{8,})(?:\/|$)/i,
     ]) {
       const match = path.match(pattern);
-      if (match?.[1]) addNum(match[1]);
+      if (!match?.[1]) continue;
+      if (/^\d+$/.test(match[1])) addNum(match[1]);
+      else keys.add(`slug:${match[1].toLowerCase()}`);
     }
     const parts = host.split(".").filter(Boolean);
     const root =
@@ -439,7 +675,17 @@ function urlsLooselyMatch(a, b) {
     const hb = ub.hostname.replace(/^www\./i, "").toLowerCase();
     const pa = ua.pathname.replace(/\/+$/, "");
     const pb = ub.pathname.replace(/\/+$/, "");
-    if (ha === hb && (pa === pb || pa.startsWith(pb) || pb.startsWith(pa)))
+    const idsA = jobUrlIdentityKeys(a).filter(
+      (k) => k.startsWith("num:") || k.startsWith("slug:"),
+    );
+    const idsB = jobUrlIdentityKeys(b).filter(
+      (k) => k.startsWith("num:") || k.startsWith("slug:"),
+    );
+    if (
+      ha === hb &&
+      (pa === pb || pa.startsWith(pb) || pb.startsWith(pa)) &&
+      !(idsA.length && idsB.length)
+    )
       return true;
   } catch {
     /* fall through */
@@ -447,6 +693,7 @@ function urlsLooselyMatch(a, b) {
   const ka = jobUrlIdentityKeys(a);
   const kb = jobUrlIdentityKeys(b);
   const setB = new Set(kb);
+  if (ka.some((k) => k.startsWith("slug:") && setB.has(k))) return true;
   const shared = ka.filter((k) => k.startsWith("num:") && setB.has(k));
   if (!shared.length) return false;
   const rootA = ka.find((k) => k.startsWith("root:"));
@@ -454,16 +701,27 @@ function urlsLooselyMatch(a, b) {
   return !!(rootA && rootB && rootA === rootB) || shared.some((k) => Number(k.slice(4)) >= 10000);
 }
 
-async function resolveAutofillForUrl(url, tabId) {
+async function resolveAutofillForUrl(url, tabId, draftIdHint, jobIdHint) {
+  await restorePendingApply();
+  if (tabId != null) bindPendingToTab(tabId, url);
   const pending = getFreshPending();
-  let draftId = null;
-  if (pending && urlsLooselyMatch(pending.url, url)) {
+  const context = applyContextForTab(tabId, url);
+  let draftId = draftIdHint || context?.draftId || null;
+  let jobId = jobIdHint || context?.jobId || null;
+  if (!draftId && pending && urlsLooselyMatchSafe(pending.url, url)) {
     draftId = pending.draftId || null;
-  } else if (pending && !url) {
+  } else if (!draftId && pending && !url) {
     draftId = pending.draftId || null;
   }
+  if (!jobId && pending && (!url || urlsLooselyMatchSafe(pending.url, url))) {
+    jobId = pending.jobId || null;
+  }
+  if (!jobId && pending?.jobId) jobId = pending.jobId;
+  if (!draftId && pending?.draftId && jobId && pending.jobId === jobId) {
+    draftId = pending.draftId;
+  }
 
-  const res = await fetchAutofill(url, draftId);
+  const res = await fetchAutofill(url, draftId, jobId);
   const data = res.data;
   // Prefer pending draft when API returned multiple.
   if (
@@ -471,7 +729,7 @@ async function resolveAutofillForUrl(url, tabId) {
     data?.drafts?.some((d) => d.draftId === pending.draftId) &&
     data.draft?.draftId !== pending.draftId
   ) {
-    const preferred = await fetchAutofill(url, pending.draftId);
+    const preferred = await fetchAutofill(url, pending.draftId, jobId);
     Object.assign(data, preferred.data);
   }
 
@@ -516,8 +774,8 @@ async function resolveAutofillForUrl(url, tabId) {
 }
 
 async function ensureContentScripts(tabId) {
-  await chrome.scripting.executeScript({
-    target: { tabId },
+  const injected = await chrome.scripting.executeScript({
+    target: { tabId, allFrames: true },
     files: [
       "content/shared.js",
       "content/adapters.js",
@@ -527,6 +785,7 @@ async function ensureContentScripts(tabId) {
       "content/submit-watch.js",
     ],
   });
+  return [...new Set((injected || []).map((row) => row.frameId))];
 }
 
 async function onApplyPageReady(url, tab) {
@@ -546,8 +805,10 @@ async function onApplyPageReady(url, tab) {
     }
     const data = await resolveAutofillForUrl(url || tab.url, tab.id);
     const pending = getFreshPending();
+    const context = applyContextForTab(tab.id, url || tab.url);
     const fromJobNester =
-      !!pending && urlsLooselyMatch(pending.url, url || tab.url);
+      !!context ||
+      (!!pending && urlsLooselyMatch(pending.url, url || tab.url));
     if (data?.draft?.draftId) {
       void fetchPdf(data.draft.draftId, data.draft.pdfUrl).catch(() => {});
     }
@@ -556,7 +817,7 @@ async function onApplyPageReady(url, tab) {
       showBanner: !!(data?.draft || fromJobNester || data?.job),
       info: data,
       fromJobNester,
-      autoFill: !!(fromJobNester && pending?.autoFill && data?.draft?.draftId),
+      autoFill: !!(data?.draft?.draftId && (fromJobNester ? pending?.autoFill !== false : true)),
       autoApplyMode: pending?.autoApplyMode || "off",
       next: peekNextApply(),
     };
@@ -604,12 +865,17 @@ function buildFillPayload(data, overrides = {}) {
     profile,
     job: data.job,
     application: data.application,
+    coverLetter:
+      data.coverLetter || data.application?.coverLetter || "",
     draft: data.draft,
     overrides: {
       contactEmail: overrides.contactEmail || profile.contactEmail,
       phone: overrides.phone || profile.phone,
       coverLetter:
-        overrides.coverLetter || data.application?.coverLetter || "",
+        overrides.coverLetter ||
+        data.coverLetter ||
+        data.application?.coverLetter ||
+        "",
     },
   };
 }
@@ -624,19 +890,42 @@ async function fillActiveTab(payload, pdfBase64, fileName, tabId) {
     id = tab?.id;
   }
   if (!id) throw new Error("No active tab.");
+  let frameIds = [0];
   try {
-    await ensureContentScripts(id);
+    frameIds = (await ensureContentScripts(id)) || [0];
   } catch {
     throw new Error(
       "Cannot run on this page. Grant host access for this site, or open a Greenhouse / Lever / Ashby apply form.",
     );
   }
-  const result = await chrome.tabs.sendMessage(id, {
+  const message = {
     type: "AUTOFILL",
     payload,
     pdfBase64: pdfBase64 || null,
     fileName: fileName || "resume.pdf",
-  });
+  };
+  const results = [];
+  for (const frameId of frameIds.length ? frameIds : [0]) {
+    try {
+      const result = await chrome.tabs.sendMessage(id, message, { frameId });
+      if (result) results.push(result);
+    } catch {
+      /* frame may not host the apply form */
+    }
+  }
+  const result =
+    results.find((row) => row?.ok && row?.upload?.uploaded) ||
+    results.find((row) => row?.ok && (row.filled || []).length) ||
+    results.find((row) => row?.ok) ||
+    results[0];
+  if (!result) throw new Error("Fill helpers not loaded on this page.");
+  if (result.ok) {
+    const tab = await chrome.tabs.get(id).catch(() => null);
+    void captureAndSaveAnswers(
+      tab || { id },
+      payload?.job?.company || "",
+    );
+  }
   return { ok: true, result };
 }
 
@@ -752,15 +1041,30 @@ async function saveAnswers(tab, message = {}) {
 }
 
 async function markApplied(tab, message = {}) {
+  await restorePendingApply();
   const url = message.tabUrl || tab?.url;
-  const data =
+  if (tab?.id) bindPendingToTab(tab.id, url);
+  const context = applyContextForTab(tab?.id, url);
+  const pending = getFreshPending();
+  let data =
     (tab?.id && session.tabInfo.get(tab.id)) ||
-    (await resolveAutofillForUrl(url, tab?.id));
-  const applicationId = data?.application?.id || message.applicationId || null;
-  const jobId = data?.job?.id || message.jobId || null;
-  if (!applicationId && !jobId) {
+    (await resolveAutofillForUrl(url, tab?.id).catch(() => null));
+  if ((!data?.job?.id && !data?.application?.id) && url) {
+    data = await resolveAutofillForUrl(url, tab?.id).catch(() => null);
+  }
+  const jobId =
+    data?.job?.id ||
+    message.jobId ||
+    context?.jobId ||
+    pending?.jobId ||
+    null;
+  const applicationId =
+    data?.job?.id && jobId && data.job.id !== jobId
+      ? null
+      : data?.application?.id || message.applicationId || null;
+  if (!applicationId && !jobId && !url) {
     throw new Error(
-      "Save this job in JobNester first, then mark it Applied.",
+      "Could not save this manual application yet. Keep the apply page open and try Mark Applied again.",
     );
   }
   await captureAndSaveAnswers(tab, data?.job?.company || message.company || "");
@@ -781,7 +1085,8 @@ async function markApplied(tab, message = {}) {
   const res = await apiAction("extension.markApplied", {
     applicationId: applicationId || undefined,
     jobId: jobId || undefined,
-    draftId: data?.draft?.draftId || undefined,
+    draftId: data?.draft?.draftId || context?.draftId || undefined,
+    url: url || undefined,
     note,
     autonomous: autonomous || undefined,
   });
@@ -926,6 +1231,7 @@ chrome.storage.session.get("pendingApply").then((stored) => {
   }
 });
 void loadMemoryBank();
+void restorePersistedToken();
 
 chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   if (info.status !== "complete" || !tab?.url) return;

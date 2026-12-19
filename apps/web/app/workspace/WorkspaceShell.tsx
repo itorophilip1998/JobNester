@@ -593,6 +593,22 @@ export default function Workspace({
             postedWithin: data.postedWithin || "any",
             appliedJobIds: applied,
             limit: 20,
+          }).filter((job) => !applied.has(job.id));
+          const sourceStats = selectedSources.map((source) => {
+            const fetched = (pool.length ? pool : next.jobs).filter((job) => {
+              const boardKey = `${job.source}:${job.sourceId}`.toLowerCase();
+              return (
+                source.company.toLowerCase() === job.company.toLowerCase() ||
+                boardKey === `${source.provider}:${source.board}`.toLowerCase()
+              );
+            }).length;
+            return {
+              id: source.id,
+              company: source.company,
+              provider: source.provider,
+              fetched,
+              total: fetched,
+            };
           });
           return {
             ok: true,
@@ -600,6 +616,9 @@ export default function Workspace({
             workplace: data.workplace || "remote",
             crawled: pool.length || next.jobs.length,
             cleaned: ranked.length,
+            siteTotal: pool.length || next.jobs.length,
+            skippedApplied: applied.size,
+            sourceStats,
             jobs: ranked.map((j) => ({
               ...j,
               crawlKey: `${j.source}:${j.sourceId}`,
@@ -765,6 +784,15 @@ export default function Workspace({
   const save = (j: Job) =>
     act("job.save", { id: j.id }, "Job saved to your applications");
   const open = (j: Job) => {
+    const app = s.applications.find((item) => item.jobId === j.id);
+    handoffApplyToExtension({
+      url: j.url,
+      draftId: app?.studioDraftId,
+      jobId: j.id,
+      title: j.title,
+      company: j.company,
+      autoFill: !!app?.studioDraftId,
+    });
     window.open(j.url, "_blank", "noopener,noreferrer");
     void act("job.view", { id: j.id });
   };
@@ -1108,6 +1136,13 @@ export default function Workspace({
                 setSelected(job);
                 setModal("application");
               }}
+              onLogApplication={async (data) =>
+                !!(await act(
+                  "application.log",
+                  data,
+                  "Manual application saved",
+                ))
+              }
               aiApplyBusy={busy}
               onStartAiApply={async () => {
                 const applyMode = s.settings.autoApplyMode || "off";
@@ -2792,7 +2827,7 @@ function SettingsPanel({
           >
             <Field
               label="Job or careers URL"
-              hint="Paste any link (Greenhouse, LinkedIn, Indeed, Jobright, company careers). We’ll auto-pick and fix a crawlable source."
+              hint="Paste Jobright, LinkedIn, Indeed, Greenhouse, or a company careers URL. We’ll add it and you can search jobs from that source."
             >
               <input
                 name="url"

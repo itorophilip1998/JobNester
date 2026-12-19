@@ -256,6 +256,7 @@ export function demoState(): AppState {
     stage: (["Saved", "Interviewing", "Applied", "Assessment"] as const)[i],
     resumeId: null,
     appliedAt: i ? new Date(Date.now() - i * 86400000).toISOString() : null,
+    createdAt: new Date(Date.now() - i * 86400000).toISOString(),
     events: [
       {
         id: `event-${i}`,

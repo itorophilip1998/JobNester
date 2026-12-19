@@ -104,13 +104,14 @@ Professional inbox hosting and domain registration remain external services. The
 
 ## Production deployment
 
-Fill `.env` with your real origins and OAuth credentials, then use `npm start`. Configure TLS and replace local database passwords before exposing services. The supplied ports bind to loopback. Set NEXT_PUBLIC_API_URL to your browser-accessible API URL; the launcher rebuilds Next.js to embed it. Internal API/worker requests use the Docker address http://ai:8000.
+Hetzner + Caddy, same edge pattern as myodd: Compose keeps web/API/AI/Postgres/Redis on loopback, and Caddy is the only public entry on `:80`/`:443`. `/api` is proxied to the API; every other path goes to Next.js.
 
-- `app.yourdomain.com` → Next.js server on port 3000
-- `api.yourdomain.com` → NestJS API on port 4000
-- `yourdomain.com` → `/portfolio` on the Next.js server
+1. Point a domain A/AAAA record at the server when you have one. Until then Caddy serves Let's Encrypt HTTPS on the public IPv4 and IPv6 addresses.
+2. Copy `.env.production.example` to `/opt/jobnester/.env` and fill secrets. Set `NEXT_PUBLIC_API_URL` to the public origin (the IP or `https://yourdomain.com`) so the browser stays same-origin. Set `TRUST_PROXY=1`.
+3. Sync the repo to `/opt/jobnester` (never overwrite the server `.env`), then run `bash scripts/deploy-remote.sh`.
+4. When DNS is live, set `DOMAIN`, `ACME_EMAIL`, and the `https://` origins in the server `.env`, then redeploy. Caddy then issues Let's Encrypt certificates.
 
-Keep the Python service internal; only API and worker should call its private endpoints. AI_SERVICE_TOKEN protects those calls. Public portfolio origins belong in PUBLIC_PORTFOLIO_ORIGINS. Use same-site dashboard/API domains for OAuth cookies.
+Keep the Python service internal; only API and worker should call its private endpoints. AI_SERVICE_TOKEN protects those calls. Public portfolio origins belong in PUBLIC_PORTFOLIO_ORIGINS. Use the same public origin for the dashboard and API so OAuth cookies stay same-site.
 
 The earlier Sites preview remains a static browser-local demo. `npm run build:site` produces that separate static export; normal `npm run build` produces the Next.js server build. Docker startup does not publish or change the hosted demo.
 

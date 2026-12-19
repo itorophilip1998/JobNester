@@ -20,7 +20,7 @@ import {
 
 const DEMO_AI_SOURCES: {
   company: string;
-  provider: "greenhouse" | "lever" | "ashby";
+  provider: "greenhouse" | "lever" | "ashby" | "linkedin" | "indeed" | "jobright";
   board: string;
 }[] = [
   { company: "Datadog", provider: "greenhouse", board: "datadog" },
@@ -45,7 +45,7 @@ function humanizeDemoBoard(slug: string) {
 
 function parseDemoBoardUrl(raw: string): {
   company: string;
-  provider: "greenhouse" | "lever" | "ashby";
+  provider: "greenhouse" | "lever" | "ashby" | "linkedin" | "indeed" | "jobright";
   board: string;
 } | null {
   const text = (raw || "").trim();
@@ -77,6 +77,26 @@ function parseDemoBoardUrl(raw: string): {
         provider: "ashby",
         board: m[1],
       };
+    if (/(^|\.)linkedin\.com$/i.test(host))
+      return { company: "LinkedIn", provider: "linkedin", board: "search" };
+    if (/(^|\.)indeed\.com$/i.test(host) || /(^|\.)simplyhired\.com$/i.test(host))
+      return { company: "Indeed", provider: "indeed", board: "search" };
+    if (/(^|\.)jobright\.ai$/i.test(host))
+      return { company: "Jobright", provider: "jobright", board: "search" };
+    const labels = host.split(".").filter(
+      (part) =>
+        part &&
+        !/^(www|www2|jobs|job|careers|career|boards|apply|com|io|ai|co|uk|net|org)$/i.test(
+          part,
+        ),
+    );
+    if (labels[0] && !/(linkedin|indeed|jobright|glassdoor)/i.test(host)) {
+      return {
+        company: humanizeDemoBoard(labels[0]),
+        provider: "greenhouse",
+        board: labels[0].replace(/[^a-zA-Z0-9_-]/g, ""),
+      };
+    }
   } catch {
     return null;
   }
@@ -86,7 +106,7 @@ function parseDemoBoardUrl(raw: string): {
 function resolveDemoUrl(raw: string): {
   sources: {
     company: string;
-    provider: "greenhouse" | "lever" | "ashby";
+    provider: "greenhouse" | "lever" | "ashby" | "linkedin" | "indeed" | "jobright";
     board: string;
   }[];
   note: string;
@@ -96,7 +116,12 @@ function resolveDemoUrl(raw: string): {
   if (parsed)
     return {
       sources: [parsed],
-      note: `Detected ${parsed.provider} board “${parsed.board}”.`,
+      note:
+        parsed.provider === "linkedin" ||
+        parsed.provider === "indeed" ||
+        parsed.provider === "jobright"
+          ? `Added ${parsed.company}. Search uses your Discover title and fetches matching jobs.`
+          : `Detected ${parsed.provider} board “${parsed.board}”.`,
       method: "parsed",
     };
   const host = (() => {
@@ -108,17 +133,13 @@ function resolveDemoUrl(raw: string): {
       return "";
     }
   })();
-  if (
-    /(linkedin\.com|indeed\.com|jobright\.ai|provn\.co|glassdoor\.com)/i.test(
-      host,
-    )
-  ) {
+  if (/(provn\.co|glassdoor\.com)/i.test(host)) {
     const brand = humanizeDemoBoard(host.split(".")[0] || "that site");
     return {
       sources: [],
       note:
         `Recognized ${brand} from the URL — JobNester can’t crawl ${brand} job feeds. ` +
-        "Open a role on that site, then paste the company’s Greenhouse, Lever, or Ashby apply link instead.",
+        "Paste LinkedIn, Indeed, Jobright, or the company’s Greenhouse, Lever, or Ashby apply link instead.",
       method: "unsupported",
     };
   }
@@ -197,7 +218,39 @@ function createDemoBatchDraft(s: AppState, source: ResumeLibraryItem, job: Job, 
     createdAt: now,
     updatedAt: now,
   });
+  applyDemoResumeFit(s, job, tailored.plainText);
   return id;
+}
+
+function applyDemoResumeFit(s: AppState, job: Job, resumeText: string) {
+  const stored = s.jobs.find((row) => row.id === job.id);
+  if (!stored) return;
+  const ats = scoreAtsFit(
+    resumeText,
+    `${stored.title}\n${stored.company}\n${stored.description}`,
+  );
+  const matches = { ...stored.matches };
+  for (const mode of s.modes) {
+    const base = matches[mode.id] || {
+      score: 0,
+      eligibility: "Needs verification" as const,
+      reasons: [],
+      gaps: [],
+    };
+    matches[mode.id] = {
+      ...base,
+      cvFit: {
+        score: ats.score,
+        reasons: ats.matched.length
+          ? [`Tailored resume covers ${ats.matched.slice(0, 6).join(", ")}.`]
+          : ["Limited keyword overlap with the tailored resume."],
+        gaps: ats.missing.slice(0, 6),
+        strengths: ats.matched.slice(0, 5),
+        method: "demo",
+      },
+    };
+  }
+  stored.matches = matches;
 }
 
 function demoAction(s: AppState, action: string, d: any): AppState {
@@ -218,6 +271,7 @@ function demoAction(s: AppState, action: string, d: any): AppState {
       stage: "Saved",
       resumeId: null,
       appliedAt: null,
+      createdAt: now,
       followUp: null,
       events: [
         { id: crypto.randomUUID(), type: "saved", at: now, note: "Job saved" },
@@ -325,6 +379,89 @@ function demoAction(s: AppState, action: string, d: any): AppState {
         n.modes,
       ),
     );
+    const imported = n.jobs[0];
+    if (imported && !n.applications.some((a) => a.jobId === imported.id))
+      n.applications.push({
+        id: crypto.randomUUID(),
+        jobId: imported.id,
+        stage: "Saved",
+        resumeId: null,
+        appliedAt: null,
+        createdAt: now,
+        followUp: null,
+        events: [
+          {
+            id: crypto.randomUUID(),
+            type: "saved",
+            at: now,
+            note: "Saved from a manual job import",
+          },
+        ],
+      });
+  }
+  if (action === "application.log") {
+    const url = canonicalUrl(d.url);
+    const appliedAt = d.appliedAt || now;
+    let job = n.jobs.find((j) => canonicalUrl(j.url) === url);
+    if (!job) {
+      job = matchAll(
+        {
+          id: crypto.randomUUID(),
+          company: d.company,
+          title: d.title,
+          location: d.location || "Not specified",
+          remote: false,
+          countries: [],
+          worldwide: false,
+          salary: "Not disclosed",
+          salaryMin: null,
+          employment: "Not specified",
+          technologies: [],
+          description: `${d.title} at ${d.company}. Logged from a manual application.`,
+          url,
+          source: "Manual",
+          sourceId: crypto.randomUUID(),
+          postedAt: now,
+          discoveredAt: now,
+          active: true,
+          viewed: true,
+          hidden: false,
+          matches: {},
+        },
+        n.profile,
+        n.modes,
+      );
+      n.jobs.unshift(job);
+    }
+    const existing = n.applications.find((a) => a.jobId === job.id);
+    if (existing) {
+      existing.stage = "Applied";
+      existing.appliedAt = existing.appliedAt || appliedAt;
+      existing.events.push({
+        id: crypto.randomUUID(),
+        type: "applied",
+        at: now,
+        note: "Logged from a manual application",
+      });
+    } else {
+      n.applications.push({
+        id: crypto.randomUUID(),
+        jobId: job.id,
+        stage: "Applied",
+        resumeId: null,
+        appliedAt,
+        createdAt: now,
+        followUp: null,
+        events: [
+          {
+            id: crypto.randomUUID(),
+            type: "applied",
+            at: appliedAt,
+            note: "Logged from a manual application",
+          },
+        ],
+      });
+    }
   }
   if (action === "application.update") {
     const i = n.applications.findIndex((a) => a.id === d.id);
@@ -471,6 +608,7 @@ function demoAction(s: AppState, action: string, d: any): AppState {
         stage: "Saved",
         resumeId: null,
         appliedAt: null,
+        createdAt: now,
         followUp: null,
         contactEmail: job.contactEmail || null,
         events: [
@@ -837,8 +975,12 @@ function demoAction(s: AppState, action: string, d: any): AppState {
       plainText = covered.plainText;
       atsFit = covered.atsFit;
     }
+    const matchedJob = n.jobs.find(
+      (job) => d.jdUrl && canonicalUrl(job.url) === canonicalUrl(d.jdUrl),
+    );
     const draft = {
       id: crypto.randomUUID(),
+      jobId: matchedJob?.id || null,
       libraryResumeId: library.id,
       name: `${library.name} · tailored`,
       jdUrl: d.jdUrl || "",
@@ -853,6 +995,7 @@ function demoAction(s: AppState, action: string, d: any): AppState {
       updatedAt: now,
     };
     n.studioDrafts.unshift(draft);
+    if (matchedJob) applyDemoResumeFit(n, matchedJob, plainText);
     (n as any).__lastStudioDraft = draft;
     (n as any).__lastStudioAtsFit = atsFit;
   }
@@ -878,6 +1021,8 @@ function demoAction(s: AppState, action: string, d: any): AppState {
     draft.structured = structured;
     draft.plainText = plainTextFromStructured(structured);
     draft.updatedAt = now;
+    const matchedJob = n.jobs.find((job) => job.id === draft.jobId);
+    if (matchedJob) applyDemoResumeFit(n, matchedJob, draft.plainText);
     (n as any).__lastStudioDraft = draft;
     (n as any).__lastStudioAtsFit = scoreAtsFit(
       draft.plainText,
@@ -902,6 +1047,8 @@ function demoAction(s: AppState, action: string, d: any): AppState {
     draft.structured = { ...draft.structured, sections };
     draft.plainText = plainTextFromStructured(draft.structured);
     draft.updatedAt = now;
+    const matchedJob = n.jobs.find((job) => job.id === draft.jobId);
+    if (matchedJob) applyDemoResumeFit(n, matchedJob, draft.plainText);
     (n as any).__lastStudioDraft = draft;
     (n as any).__lastStudioEditReply = `Applied: ${note.slice(0, 120)}`;
     (n as any).__lastStudioAtsFit = scoreAtsFit(

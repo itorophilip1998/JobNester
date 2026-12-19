@@ -218,6 +218,7 @@ export interface Application {
   stage: Stage;
   resumeId: string | null;
   appliedAt: string | null;
+  createdAt?: string;
   events: { id: string; type: string; at: string; note: string }[];
   followUp: string | null;
   contactEmail?: string | null;
@@ -314,9 +315,17 @@ export interface Portfolio {
   published: boolean;
   publicResumeId: string | null;
 }
+export const ATS_PROVIDERS = ["greenhouse", "lever", "ashby"] as const;
+export const SEARCH_PROVIDERS = ["linkedin", "indeed", "jobright"] as const;
+export type AtsProvider = (typeof ATS_PROVIDERS)[number];
+export type SearchProvider = (typeof SEARCH_PROVIDERS)[number];
+export type SourceProvider = AtsProvider | SearchProvider;
+export function isSearchProvider(provider: string): provider is SearchProvider {
+  return (SEARCH_PROVIDERS as readonly string[]).includes(provider);
+}
 export interface Source {
   id: string;
-  provider: "greenhouse" | "lever" | "ashby";
+  provider: SourceProvider;
   board: string;
   company: string;
   enabled: boolean;
@@ -1217,15 +1226,30 @@ export function jobUrlIdentityKeys(raw: string): string[] {
     const host = u.hostname.replace(/^www\./i, "").toLowerCase();
     const path = u.pathname.replace(/\/+$/, "") || "/";
     const keys = new Set<string>();
+    const greenhouse = /(?:^|\.)greenhouse\.io$/i.test(host);
     const addNum = (value: string | undefined | null) => {
       const id = String(value || "").trim();
       if (/^\d{5,}$/.test(id)) keys.add(`num:${id}`);
     };
 
     for (const [key, value] of u.searchParams.entries()) {
-      if (/^(id|job_?id|gh_jid|jid|lid|requisition_?id)$/i.test(key)) {
+      if (
+        /^(id|job_?id|gh_jid|jid|lid|requisition_?id)$/i.test(key) ||
+        (greenhouse && /^token$/i.test(key))
+      ) {
         addNum(value);
         if (value.trim()) keys.add(`qid:${key.toLowerCase()}:${value.trim()}`);
+      }
+      if (/^jr_id$/i.test(key) && value.trim()) {
+        keys.add(`slug:${value.trim().toLowerCase()}`);
+        keys.add(`qid:jr_id:${value.trim().toLowerCase()}`);
+      }
+      if (
+        greenhouse &&
+        /^for$/i.test(key) &&
+        /^[a-z0-9_-]{2,100}$/i.test(value.trim())
+      ) {
+        keys.add(`board:${value.trim().toLowerCase()}`);
       }
     }
 
@@ -1235,6 +1259,7 @@ export function jobUrlIdentityKeys(raw: string): string[] {
       /\/job\/(\d{5,})(?:\/|$)/i,
       /\/positions?\/(\d{5,})(?:\/|$)/i,
       /\/postings?\/([a-f0-9-]{8,})(?:\/|$)/i,
+      /\/jobs\/info\/([a-z0-9]{8,})(?:\/|$)/i,
     ];
     for (const pattern of patterns) {
       const match = path.match(pattern);
@@ -1304,12 +1329,28 @@ export function urlsReferToSameJob(a: string, b: string): boolean {
   const sharedSlug = ka.find((k) => k.startsWith("slug:") && setB.has(k));
   if (sharedSlug) return true;
 
+  const jrA = ka
+    .filter((k) => k.startsWith("qid:jr_id:"))
+    .map((k) => k.slice("qid:jr_id:".length));
+  const jrB = kb
+    .filter((k) => k.startsWith("qid:jr_id:"))
+    .map((k) => k.slice("qid:jr_id:".length));
+  if (
+    jrA.some((id) => setB.has(`slug:${id}`) || jrB.includes(id)) ||
+    jrB.some((id) => new Set(ka).has(`slug:${id}`))
+  )
+    return true;
+
   try {
     const ua = new URL(a);
     const ub = new URL(b);
     const ha = ua.hostname.replace(/^www\./i, "").toLowerCase();
     const hb = ub.hostname.replace(/^www\./i, "").toLowerCase();
     if (ha !== hb) return false;
+    const idsA = ka.filter((k) => k.startsWith("num:") || k.startsWith("slug:"));
+    const idsB = kb.filter((k) => k.startsWith("num:") || k.startsWith("slug:"));
+    // Generic apply paths like /embed/job_app are shared across jobs.
+    if (idsA.length && idsB.length) return false;
     const pa = ua.pathname.replace(/\/+$/, "");
     const pb = ub.pathname.replace(/\/+$/, "");
     return pa === pb || pa.startsWith(pb) || pb.startsWith(pa);
@@ -1341,6 +1382,14 @@ export function answerMemoryKey(label: string, company?: string) {
   const text = normalize(label || "");
   if (!text) return "";
   if (/sponsor|visa/.test(text)) return "visa_sponsorship";
+  if (
+    (/authori[sz]ed to work|work authori[sz]ation|legally authori[sz]ed|eligible to work/.test(
+      text,
+    ) &&
+      !/united kingdom|\buk\b|\bcanada\b/.test(text)) ||
+    /authori[sz]ed to work in (the )?(us|u s|united states)/.test(text)
+  )
+    return "us_work_authorization";
   if (/employment agreement|post employment|restriction/.test(text))
     return "employment_agreements";
   if (/country of residence|current country|where do you (live|reside)/.test(text))
@@ -1350,6 +1399,16 @@ export function answerMemoryKey(label: string, company?: string) {
   if (/phone country|country code|^country$/.test(text)) return "phone_country";
   if (/prefer|preferred name|name you.d prefer/.test(text)) return "preferred_name";
   if (/gitlab username/.test(text)) return "gitlab_username";
+  if (
+    /github/.test(text) &&
+    !/sdk|library|tracking script|npm|cocoapods|describe your part/.test(text)
+  )
+    return "github";
+  if (
+    /^(location city|location|current location|candidate location)$/.test(text) ||
+    /^location city\b/.test(text)
+  )
+    return "location_city";
   if (/linkedin/.test(text)) return "linkedin";
   if (/interview|accessib|adjustment|accommodation/.test(text))
     return "interview_adjustments";
@@ -1430,6 +1489,29 @@ export function answerMemoryLookup(
   for (const item of Object.values(byKey)) {
     if (item.key === key) return item.value;
     if (item.key.startsWith(key + "_") || key.startsWith(item.key + "_"))
+      return item.value;
+    if (
+      key === "us_work_authorization" &&
+      /authori[sz]ed to work|work authori[sz]ation/.test(
+        `${item.key} ${normalize(item.label || "")}`,
+      )
+    )
+      return item.value;
+    if (
+      key === "github" &&
+      /github/.test(`${item.key} ${normalize(item.label || "")}`) &&
+      !/sdk|library|tracking script|npm|cocoapods/.test(
+        `${item.key} ${normalize(item.label || "")}`,
+      ) &&
+      /github\.com\//i.test(item.value)
+    )
+      return item.value;
+    if (
+      key === "location_city" &&
+      /location city|current location|^location$/.test(
+        `${normalize(item.label || "")} ${item.key.replace(/_/g, " ")}`,
+      )
+    )
       return item.value;
     const lab = normalize(item.label || "");
     if (lab && (lab.includes(text) || text.includes(lab)) && lab.length > 8)
@@ -1720,13 +1802,269 @@ export function composeResume(
       "",
     ]),
   ].join("\n");
-  const coverLetter = `Dear Hiring Team,\n\nI am applying for ${job.title} at ${job.company}. My background includes ${skills.slice(0, 5).join(", ")}.\n\n${evidence
-    .slice(0, 3)
-    .map((e) => e.text)
-    .join(
-      "\n\n",
-    )}\n\nI would welcome a conversation about how this experience could support your team.\n\nBest regards,\n${profile.name}`;
+  const coverLetter = composeCoverLetter({
+    name: profile.name,
+    headline: profile.headline,
+    skills,
+    evidence,
+    job,
+  });
   return { content, coverLetter, evidenceIds: evidence.map((e) => e.id) };
+}
+
+const COVER_HEADING =
+  /^(career profile|areas of expertise|professional experience|work experience|key projects|selected projects|education|additional training|technical skills|skills|summary|profile)$/i;
+const COVER_PAGE = /^(--\s*\d+\s*of\s*\d+\s*--|.*\|\s*.+\s+\d+)$/i;
+const COVER_CONTACT =
+  /@|linkedin\.com|github\.com|https?:\/\/|\+\d[\d\s().-]{7,}|\butc[+-]\d/i;
+
+function coverJobTokens(job: Pick<Job, "title" | "description">) {
+  return [
+    ...new Set(
+      normalize(`${job.title} ${job.description || ""}`)
+        .split(" ")
+        .filter((token) => token.length > 3),
+    ),
+  ];
+}
+
+function isCoverNoise(line: string, name: string, jobTitle: string) {
+  const value = line.replace(/^[-–—*•]\s*/, "").trim();
+  if (!value) return true;
+  if (name && normalize(value) === normalize(name)) return true;
+  if (jobTitle && normalize(value) === normalize(jobTitle)) return true;
+  if (COVER_HEADING.test(value) || COVER_PAGE.test(value)) return true;
+  if (COVER_CONTACT.test(value)) return true;
+  if (name && value.toLowerCase().includes(name.toLowerCase()) && value.length < 220)
+    return true;
+  if (jobTitle && value.includes(jobTitle)) return true;
+  if (/\|/.test(value) && value.length < 90) return true;
+  if (/^(frontend|backend|cloud|data|security|mobile|devops)[^:]{0,40}:/i.test(value))
+    return true;
+  return value.length < 36;
+}
+
+function unwrapCoverLines(text: string) {
+  const lines = String(text || "")
+    .split(/\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const out: string[] = [];
+  for (const line of lines) {
+    const bullet = /^[-–—*•]\s*/.test(line);
+    const cleaned = line.replace(/^[-–—*•]\s*/, "").trim();
+    const standalone =
+      COVER_HEADING.test(cleaned) ||
+      COVER_PAGE.test(cleaned) ||
+      COVER_CONTACT.test(cleaned) ||
+      /\|/.test(cleaned) ||
+      /^(frontend|backend|cloud|data|security|mobile|devops)[^:]{0,40}:/i.test(
+        cleaned,
+      ) ||
+      cleaned.length < 36;
+    if (!out.length || bullet || standalone) {
+      out.push(cleaned);
+      continue;
+    }
+    const prev = out[out.length - 1];
+    const prevStandalone =
+      COVER_HEADING.test(prev) ||
+      COVER_PAGE.test(prev) ||
+      COVER_CONTACT.test(prev) ||
+      /\|/.test(prev) ||
+      /^(frontend|backend|cloud|data|security|mobile|devops)[^:]{0,40}:/i.test(
+        prev,
+      ) ||
+      prev.length < 36;
+    if (prev && !prevStandalone && !/[.!?]$/.test(prev)) {
+      out[out.length - 1] = `${prev} ${cleaned}`;
+    } else out.push(cleaned);
+  }
+  return out;
+}
+
+function coverClaimsFromResume(
+  resumeText: string,
+  name: string,
+  jobTitle: string,
+) {
+  return unwrapCoverLines(resumeText)
+    .map((line) => line.replace(/^(career profile|summary|profile)\s+/i, "").trim())
+    .filter((line) => !isCoverNoise(line, name, jobTitle));
+}
+
+function coverClaimsFromEvidence(evidence: Evidence[]) {
+  const claims: string[] = [];
+  for (const item of evidence) {
+    for (const line of unwrapCoverLines(item.text || "")) {
+      if (isCoverNoise(line, "", "")) continue;
+      claims.push(line);
+    }
+  }
+  return claims;
+}
+
+function rankCoverClaims(claims: string[], job: Pick<Job, "title" | "description">) {
+  const tokens = coverJobTokens(job);
+  const seen = new Set<string>();
+  const action =
+    /^(developed|built|designed|implemented|engineered|worked|supported|led|created|integrated|orchestrated|wrote|architected|improved|reduced|managed|directed)\b/i;
+  return claims
+    .map((claim) => {
+      const hay = normalize(claim);
+      let score = tokens.filter((token) => hay.includes(token)).length;
+      if (action.test(claim)) score += 6;
+      if (/\b(python|fastapi|api|backend|postgresql|pytest|pipeline|evaluation)\b/i.test(claim))
+        score += 4;
+      if (/^[^:]{2,40}:\s/.test(claim) && !action.test(claim)) score -= 5;
+      return { claim, score };
+    })
+    .filter((row) => {
+      const key = normalize(row.claim);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .sort((a, b) => b.score - a.score || b.claim.length - a.claim.length)
+    .map((row) => row.claim);
+}
+
+function coverSkills(
+  skills: string[],
+  haystack: string,
+  job: Pick<Job, "title" | "description">,
+) {
+  const pool = [
+    ...skills,
+    ...[
+      "Python",
+      "FastAPI",
+      "Node.js",
+      "TypeScript",
+      "PostgreSQL",
+      "REST",
+      "GraphQL",
+      "Docker",
+      "Kubernetes",
+      "pytest",
+      "Jest",
+    ].filter((skill) =>
+      new RegExp(`\\b${skill.replace(".", "\\.")}\\b`, "i").test(haystack),
+    ),
+  ];
+  const unique: string[] = [];
+  for (const skill of pool) {
+    const value = skill.trim();
+    if (!value) continue;
+    if (unique.some((item) => normalize(item) === normalize(value))) continue;
+    unique.push(value);
+  }
+  const jobText = `${job.title} ${job.description || ""}`;
+  return unique
+    .sort(
+      (a, b) =>
+        Number(new RegExp(`\\b${b.replace(".", "\\.")}\\b`, "i").test(jobText)) -
+        Number(new RegExp(`\\b${a.replace(".", "\\.")}\\b`, "i").test(jobText)),
+    )
+    .slice(0, 6);
+}
+
+export function isWeakCoverLetter(
+  letter: string,
+  job?: Pick<Job, "title" | "company">,
+) {
+  const text = String(letter || "").trim();
+  if (!text) return true;
+  if (COVER_CONTACT.test(text)) return true;
+  const paragraphs = text
+    .split(/\n+/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (
+    job?.title &&
+    paragraphs.some((line) => normalize(line) === normalize(job.title))
+  )
+    return true;
+  const body = paragraphs.filter(
+    (line) =>
+      !/^dear\b/i.test(line) &&
+      !/^best regards,?$/i.test(line) &&
+      !/^i am applying for\b/i.test(line) &&
+      !/^i would welcome a conversation\b/i.test(line),
+  );
+  const substantial = body.filter((line) => line.length >= 80);
+  return substantial.length < 2;
+}
+
+export function composeCoverLetter(opts: {
+  name: string;
+  headline?: string;
+  skills?: string[];
+  evidence?: Evidence[];
+  resumeText?: string;
+  job: Pick<Job, "title" | "company" | "description">;
+}) {
+  const name = (opts.name || "Candidate").trim();
+  const job = opts.job;
+  const resumeClaims = coverClaimsFromResume(
+    opts.resumeText || "",
+    name,
+    job.title,
+  );
+  const evidenceClaims = coverClaimsFromEvidence(opts.evidence || []);
+  const ranked = rankCoverClaims(
+    [...resumeClaims, ...evidenceClaims],
+    job,
+  );
+  const profileClaimRaw =
+    ranked.find((claim) => /years of professional experience/i.test(claim)) ||
+    ranked.find((claim) => claim.length > 120 && /experience/i.test(claim));
+  const profileClaim = profileClaimRaw
+    ? profileClaimRaw.split(/(?<=\.)\s+/).slice(0, 2).join(" ")
+    : "";
+  const action =
+    /^(developed|built|designed|implemented|engineered|worked|supported|led|created|integrated|orchestrated|wrote|architected|improved|reduced|managed|directed)\b/i;
+  const bodyClaims = ranked
+    .filter((claim) => claim !== profileClaimRaw)
+    .filter((claim) => claim.length >= 48 && claim.length <= 280)
+    .filter(
+      (claim) =>
+        action.test(claim) ||
+        /\b(python|fastapi|api|backend|postgres|pytest|pipeline)/i.test(claim),
+    )
+    .slice(0, 3);
+  const haystack = [
+    opts.resumeText || "",
+    ...(opts.evidence || []).map((item) => item.text),
+    ...(opts.skills || []),
+  ].join("\n");
+  const skills = coverSkills(opts.skills || [], haystack, job);
+  const headline = (opts.headline || "").trim();
+  const openingBits = [
+    `I am applying for the ${job.title} role at ${job.company}.`,
+  ];
+  if (profileClaim) openingBits.push(profileClaim.endsWith(".") ? profileClaim : `${profileClaim}.`);
+  else if (headline && normalize(headline) !== normalize(job.title)) {
+    openingBits.push(
+      skills.length
+        ? `I am a ${headline.toLowerCase()} with experience in ${skills.join(", ")}.`
+        : `I am a ${headline.toLowerCase()}.`,
+    );
+  } else if (skills.length) {
+    openingBits.push(`My background includes ${skills.join(", ")}.`);
+  }
+  const paragraphs = [
+    "Dear Hiring Team,",
+    "",
+    openingBits.join(" "),
+    "",
+    ...bodyClaims.flatMap((claim) => [claim, ""]),
+    `I would welcome a conversation about how this experience could support the ${job.title} work at ${job.company}.`,
+    "",
+    "Best regards,",
+    name,
+  ];
+  return paragraphs.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 export function applyTransition(
   app: Application,

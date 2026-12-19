@@ -6,10 +6,14 @@ import {
   matchJob,
   matchAll,
   composeResume,
+  composeCoverLetter,
+  isWeakCoverLetter,
   canonicalUrl,
   jobUrlIdentityKeys,
   urlsReferToSameJob,
   fingerprint,
+  answerMemoryKey,
+  answerMemoryLookup,
   applyTransition,
   rankDiscoverJobs,
   buildExternalJobSearchLinks,
@@ -31,8 +35,30 @@ import {
   normalizePosting,
   locationEligibility,
   descriptionSimilarity,
+  originalPostingUrl,
 } from "../apps/worker/src/collectors.js";
+import {
+  isSpecificJobUrl,
+} from "../apps/worker/src/original-posting.js";
 import { resumeLayout, runText } from "../apps/api/src/documents/resume-layout.js";
+import {
+  careerBoardCandidates,
+  greenhouseJobId,
+  parseBoardUrl,
+  parseSearchSource,
+} from "../apps/api/src/boards/board-sources.js";
+import {
+  parseIndeedMosaic,
+  parseJobrightDetail,
+  parseJobrightJobs,
+  parseJobrightTotal,
+  parseLinkedInSearchHtml,
+  parseLinkedInTotal,
+  parseSimplyHiredJobPage,
+  parseSimplyHiredJobs,
+  parseSimplyHiredTotal,
+} from "../apps/worker/src/aggregator-collect.js";
+import { resolveCareerBoard } from "../apps/api/src/boards/career-resolve.js";
 const profile: Profile = {
   ...emptyState().profile,
   name: "Test Engineer",
@@ -142,6 +168,77 @@ test("generated claims come verbatim from verified evidence", () => {
   assert.ok(cv.content.includes("Real Employer"));
   assert.ok(!cv.content.includes("increased revenue"));
   assert.deepEqual(cv.evidenceIds, ["e1"]);
+  assert.match(cv.coverLetter, /Dear Hiring Team/);
+  assert.ok(cv.coverLetter.includes(profile.evidence[0].text) || cv.coverLetter.includes("TypeScript"));
+});
+test("cover letters use resume evidence and reject contact-header dumps", () => {
+  const weak = [
+    "Dear Hiring Team,",
+    "",
+    "I am applying for Intermediate Backend Engineer (Python), AI Platform: Evaluations at GitLab.",
+    "",
+    "Intermediate Backend Engineer (Python), AI Platform: Evaluations",
+    "",
+    "Nigeria (UTC+1) | +1 (620) 690-4723 | itorophilip1998@gmail.com",
+    "",
+    "linkedin.com/in/mr-philip-1b2182225 | github.com/itorophilip1998 | philips-folio.vercel.app",
+    "",
+    "I would welcome a conversation about how this experience could support your team.",
+    "",
+    "Best regards,",
+    "PHILIP E. ITORO",
+  ].join("\n");
+  assert.equal(
+    isWeakCoverLetter(weak, {
+      title: "Intermediate Backend Engineer (Python), AI Platform: Evaluations",
+      company: "GitLab",
+    }),
+    true,
+  );
+  const letter = composeCoverLetter({
+    name: "PHILIP E. ITORO",
+    headline: "SENIOR FULL-STACK ENGINEER | CLOUD & PLATFORM ENGINEERING",
+    skills: [],
+    evidence: profile.evidence,
+    resumeText: [
+      "PHILIP E. ITORO",
+      "Intermediate Backend Engineer (Python), AI Platform: Evaluations",
+      "Nigeria (UTC+1) | +1 (620) 690-4723 | itorophilip1998@gmail.com",
+      "linkedin.com/in/mr-philip-1b2182225 | github.com/itorophilip1998 | philips-folio.vercel.app",
+      "CAREER PROFILE",
+      "Senior Full-Stack Engineer with 8+ years of professional experience building scalable web and mobile applications, backend services and cloud-native platforms.",
+      "PROFESSIONAL EXPERIENCE",
+      "• Worked across NestJS/GraphQL, Prisma migrations, PostgreSQL, and FastAPI to connect mobile workflows with persistent backend and AI services.",
+      "• Supported asynchronous AI inference using queued work and bounded thread-pool concurrency.",
+      "• Designed and implemented REST APIs and backend services using Laravel, PHP, and Node.js.",
+    ].join("\n"),
+    job: {
+      title: "Intermediate Backend Engineer (Python), AI Platform: Evaluations",
+      company: "GitLab",
+      description:
+        "Build the Python systems GitLab uses to evaluate models. Maintain CEF Python service, pytest, APIs, and pipelines.",
+    },
+  });
+  assert.match(letter, /GitLab/);
+  assert.match(letter, /Python|FastAPI|PostgreSQL|backend/i);
+  assert.doesNotMatch(letter, /linkedin\.com|itorophilip1998@gmail\.com|\+1 \(620\)/);
+  assert.equal(
+    letter
+      .split("\n")
+      .filter(
+        (line) =>
+          line.trim() ===
+          "Intermediate Backend Engineer (Python), AI Platform: Evaluations",
+      ).length,
+    0,
+  );
+  assert.equal(
+    isWeakCoverLetter(letter, {
+      title: "Intermediate Backend Engineer (Python), AI Platform: Evaluations",
+      company: "GitLab",
+    }),
+    false,
+  );
 });
 test("CV generation rejects unverified evidence IDs", () =>
   assert.throws(
@@ -266,6 +363,63 @@ test("normalizes Greenhouse, Lever, and Ashby feed shapes", () => {
     assert.equal(j.worldwide, true);
     assert.ok(!j.description.includes("<p>"));
   }
+});
+test("career boards keep the original posting URL instead of the apply form", () => {
+  const source = {
+    id: "s",
+    provider: "ashby" as const,
+    board: "ramp",
+    company: "Ramp",
+    enabled: true,
+    lastRun: null,
+    lastError: null,
+  };
+  const ashby = normalizePosting(
+    source,
+    {
+      id: "8fda0ec7-e19f-4407-94b8-e1d2cfabdff1",
+      title: "Software Engineer, Backend",
+      descriptionPlain: "TypeScript PostgreSQL APIs",
+      location: "Remote",
+      jobUrl:
+        "https://jobs.ashbyhq.com/ramp/8fda0ec7-e19f-4407-94b8-e1d2cfabdff1",
+      applyUrl:
+        "https://jobs.ashbyhq.com/ramp/8fda0ec7-e19f-4407-94b8-e1d2cfabdff1/application",
+    },
+    modes,
+  );
+  assert.equal(
+    ashby?.url,
+    "https://jobs.ashbyhq.com/ramp/8fda0ec7-e19f-4407-94b8-e1d2cfabdff1",
+  );
+  const lever = normalizePosting(
+    { ...source, provider: "lever", board: "palantir", company: "Palantir" },
+    {
+      id: "9aadca04-df88-4b46-95d8-c3b2628b30b0",
+      text: "Backend Software Engineer",
+      descriptionPlain: "TypeScript PostgreSQL APIs",
+      hostedUrl:
+        "https://jobs.lever.co/palantir/9aadca04-df88-4b46-95d8-c3b2628b30b0",
+      applyUrl:
+        "https://jobs.lever.co/palantir/9aadca04-df88-4b46-95d8-c3b2628b30b0/apply",
+    },
+    modes,
+  );
+  assert.equal(
+    lever?.url,
+    "https://jobs.lever.co/palantir/9aadca04-df88-4b46-95d8-c3b2628b30b0",
+  );
+  assert.equal(
+    originalPostingUrl(
+      "https://jobs.ashbyhq.com/linear/069c4628-88d7-4e4d-b393-c996fc7f3076/application",
+    ),
+    "https://jobs.ashbyhq.com/linear/069c4628-88d7-4e4d-b393-c996fc7f3076",
+  );
+  assert.equal(
+    isSpecificJobUrl("https://jobs.dropbox.com/listing/8443107?gh_jid=8443107"),
+    true,
+  );
+  assert.equal(isSpecificJobUrl("https://jobright.ai/"), false);
 });
 test("similarity is conservative for unrelated vacancies", () => {
   assert.equal(descriptionSimilarity("Build APIs", "Work retail"), 0);
@@ -476,6 +630,270 @@ test("structured resume helpers preserve sections and bold terms", () => {
   );
   assert.match(plainTextFromStructured(bolded), /Mathematics/);
 });
+test("career URLs resolve to employer board candidates", () => {
+  assert.deepEqual(
+    careerBoardCandidates("https://jobs.dropbox.com/listing/8443107?gh_jid=8443107"),
+    ["dropbox"],
+  );
+  assert.deepEqual(careerBoardCandidates("https://www.dropbox.jobs/en/jobs"), [
+    "dropbox",
+  ]);
+  assert.equal(
+    greenhouseJobId(
+      "https://www.dropbox.jobs/en/jobs/apply/?id=8443107",
+    ),
+    "",
+  );
+  assert.equal(
+    greenhouseJobId("https://jobs.dropbox.com/listing/8443107?gh_jid=8443107"),
+    "8443107",
+  );
+  assert.equal(
+    parseBoardUrl("https://boards.greenhouse.io/embed/job_board?for=dropbox")
+      ?.board,
+    "dropbox",
+  );
+  assert.deepEqual(
+    careerBoardCandidates("https://www.linkedin.com/jobs/view/123"),
+    [],
+  );
+  assert.deepEqual(parseSearchSource("https://jobright.ai/"), {
+    company: "Jobright",
+    provider: "jobright",
+    board: "search",
+  });
+  assert.equal(parseSearchSource("linkedin.com")?.provider, "linkedin");
+  assert.equal(
+    parseSearchSource("https://www.indeed.com/jobs?q=backend+engineer")?.board,
+    "backend-engineer",
+  );
+  assert.equal(parseSearchSource("https://glassdoor.com/Job"), null);
+});
+test("aggregator search parsers read public LinkedIn, Jobright, and Indeed cards", () => {
+  const linkedin = parseLinkedInSearchHtml(`
+    <div class="base-card" data-entity-urn="urn:li:jobPosting:4374147499">
+      <a class="base-card__full-link" href="https://www.linkedin.com/jobs/view/senior-software-engineer-backend-core-at-read-ai-4374147499?position=1"></a>
+      <h3 class="base-search-card__title">Senior Software Engineer - Backend (Core)</h3>
+      <h4 class="base-search-card__subtitle">Read AI</h4>
+      <span class="job-search-card__location">Seattle, WA</span>
+      <time datetime="2026-12-15"></time>
+    </div>
+  `);
+  assert.equal(linkedin[0]?.id, "4374147499");
+  assert.equal(linkedin[0]?.company, "Read AI");
+  assert.match(linkedin[0]?.url || "", /linkedin\.com\/jobs\/view\//);
+
+  const jobright = parseJobrightJobs({
+    props: {
+      pageProps: {
+        jobList: [
+          {
+            jobResult: {
+              jobId: "6b268d1d6b78cb638370a069",
+              jobTitle: "Senior Software Engineer, Backend",
+              jobLocation: "Tempe, AZ",
+              jobSummary: "Build backend services",
+              workModel: "Hybrid",
+              salaryDesc: "$158K/yr - $208K/yr",
+              publishTime: "2026-12-19 13:56:45",
+              url: "https://jobright.ai/jobs/info/6b268d1d6b78cb638370a069?utm_source=1014",
+            },
+            companyResult: { companyName: "Oscar Health" },
+          },
+        ],
+      },
+    },
+  });
+  assert.equal(jobright[0]?.company, "Oscar Health");
+  assert.equal(
+    jobright[0]?.url,
+    "https://jobright.ai/jobs/info/6b268d1d6b78cb638370a069",
+  );
+  assert.equal(
+    parseJobrightTotal({ props: { pageProps: { totalJobs: 5717 } } }),
+    5717,
+  );
+  assert.equal(parseSimplyHiredTotal({ resultCount: 6814 }), 6814);
+  assert.equal(
+    parseLinkedInTotal(
+      '<span class="results-context-header__job-count">11,000+</span>',
+    ),
+    11000,
+  );
+
+  const indeed = parseSimplyHiredJobs({
+    props: {
+      pageProps: {
+        jobs: [
+          {
+            jobKey: "abc123",
+            title: "Backend Software Engineer",
+            company: "SDVI Corporation",
+            location: "Sunnyvale, CA",
+            snippet: "Build python backend services",
+            salaryInfo: "$90,000 - $145,000 a year",
+            remoteAttributes: ["Remote"],
+            dateOnIndeed: 1794522179637,
+          },
+        ],
+      },
+    },
+  });
+  assert.equal(indeed[0]?.company, "SDVI Corporation");
+  assert.equal(indeed[0]?.url, "https://www.simplyhired.com/job/abc123");
+  const hiredPage = parseSimplyHiredJobPage({
+    props: {
+      pageProps: {
+        jobKey: "abc123",
+        jobTitle: "Backend Software Engineer",
+        employerName: "SDVI Corporation",
+        formattedLocation: "Sunnyvale, CA",
+        jobDescriptionHtml:
+          "<p>Build python backend services for media workflows.</p>",
+      },
+    },
+  });
+  assert.equal(hiredPage?.company, "SDVI Corporation");
+  assert.match(hiredPage?.description || "", /python backend/);
+  const jobrightDetail = parseJobrightDetail({
+    props: {
+      pageProps: {
+        dataSource: {
+          jobResult: {
+            jobId: "6aecafde3967d67f6359e928",
+            jobNlpTitle: "Staff Software Engineer, Fullstack",
+            jobSummary: "Build fullstack account management tools.",
+            coreResponsibilities: ["Ship TypeScript services"],
+            workModel: "Hybrid",
+          },
+          companyResult: {
+            companyName: "Affirm",
+            companyURL: "https://www.affirm.com",
+          },
+        },
+      },
+    },
+  });
+  assert.equal(jobrightDetail?.company, "Affirm");
+  assert.match(jobrightDetail?.description || "", /TypeScript services/);
+
+  const mosaic = parseIndeedMosaic(
+    `window.mosaic.providerData["mosaic-provider-jobcards"]={"metaData":{"mosaicProviderJobCardsModel":{"results":[{"jobkey":"jk1","title":"Backend Engineer","company":"GitLab","formattedLocation":"Remote","snippet":"APIs"}]}}};`,
+  );
+  assert.equal(mosaic[0]?.company, "GitLab");
+});
+test("aggregator postings keep the hiring company name", () => {
+  const source = {
+    id: "s",
+    provider: "linkedin" as const,
+    board: "search",
+    company: "LinkedIn",
+    enabled: true,
+    lastRun: null,
+    lastError: null,
+  };
+  const job = normalizePosting(
+    source,
+    {
+      id: "4374147499",
+      title: "Senior Software Engineer",
+      company: "Read AI",
+      description: "TypeScript PostgreSQL APIs",
+      location: "Seattle, WA",
+      absolute_url: "https://www.linkedin.com/jobs/view/4374147499",
+    },
+    modes,
+  );
+  assert.equal(job?.company, "Read AI");
+  assert.equal(job?.source, "linkedin");
+});
+test("company careers URL probes the live Dropbox Greenhouse board", async () => {
+  const resolved = await resolveCareerBoard(
+    "https://jobs.dropbox.com/listing/8443107?gh_jid=8443107",
+  );
+  assert.ok(resolved);
+  assert.equal(resolved?.sources[0]?.provider, "greenhouse");
+  assert.equal(resolved?.sources[0]?.board, "dropbox");
+});
+test("answer memory reuses EEO and US work authorization answers", () => {
+  assert.equal(answerMemoryKey("Gender"), "eeo_gender");
+  assert.equal(answerMemoryKey("Please identify your race"), "eeo_race_ethnicity");
+  assert.equal(answerMemoryKey("Veteran Status"), "eeo_veteran");
+  assert.equal(
+    answerMemoryKey("Are you currently authorized to work in the US?*"),
+    "us_work_authorization",
+  );
+  const memory = [
+    {
+      key: "q_are_you_currently_authorized_to_work_in_the_us_are_you_currently_authorized_to_w",
+      label:
+        "are you currently authorized to work in the us?* are you currently authorized to work in t",
+      value: "Yes",
+      kind: "yesno" as const,
+      updatedAt: "2026-12-19T00:00:00.000Z",
+    },
+    {
+      key: "eeo_race_ethnicity",
+      label: "race",
+      value: "Black or African American",
+      kind: "select" as const,
+      updatedAt: "2026-12-19T00:00:00.000Z",
+    },
+  ];
+  assert.equal(
+    answerMemoryLookup(memory, "Are you currently authorized to work in the US?*"),
+    "Yes",
+  );
+  assert.equal(
+    answerMemoryLookup(memory, "Please identify your race"),
+    "Black or African American",
+  );
+});
+test("answer memory reuses GitHub, city, and pronoun answers", () => {
+  assert.equal(answerMemoryKey("Please share your Github URL:"), "github");
+  assert.equal(answerMemoryKey("GitHub"), "github");
+  assert.equal(answerMemoryKey("Location (City)*"), "location_city");
+  assert.equal(answerMemoryKey("Current location"), "location_city");
+  assert.equal(answerMemoryKey("Pronouns"), "eeo_pronoun");
+  assert.equal(
+    answerMemoryKey(
+      "Please add a link to an SDK, library, or tracking script you helped ship (GitHub, npm)",
+    ).startsWith("q_"),
+    true,
+  );
+  const memory = [
+    {
+      key: "q_github",
+      label: "github",
+      value: "https://github.com/itorophilip1998",
+      kind: "text" as const,
+      updatedAt: "2026-12-19T00:00:00.000Z",
+    },
+    {
+      key: "q_location_city_location_city",
+      label: "location (city)* location (city)*",
+      value: "Port Harcourt, Rivers, Nigeria",
+      kind: "text" as const,
+      updatedAt: "2026-12-19T00:00:00.000Z",
+    },
+    {
+      key: "eeo_pronoun",
+      label: "pronouns",
+      value: "He/him/his",
+      kind: "select" as const,
+      updatedAt: "2026-12-19T00:00:00.000Z",
+    },
+  ];
+  assert.equal(
+    answerMemoryLookup(memory, "Please share your Github URL:"),
+    "https://github.com/itorophilip1998",
+  );
+  assert.equal(
+    answerMemoryLookup(memory, "Location (City)*"),
+    "Port Harcourt, Rivers, Nigeria",
+  );
+  assert.equal(answerMemoryLookup(memory, "Pronouns"), "He/him/his");
+});
 test("job URL identity matches Dropbox listing to apply form", () => {
   const listing =
     "https://jobs.dropbox.com/listing/8443107?gh_jid=8443107";
@@ -498,6 +916,31 @@ test("job URL identity matches Dropbox listing to apply form", () => {
     ),
     true,
   );
+});
+test("job URL identity matches Greenhouse embed apply links to Jobright and board posts", () => {
+  const embed =
+    "https://job-boards.greenhouse.io/embed/job_app?for=northbeam&token=4726569006&jr_id=6afdf506f170d82b3966fec2";
+  const jobright = "https://jobright.ai/jobs/info/6afdf506f170d82b3966fec2";
+  const posting = "https://job-boards.greenhouse.io/northbeam/jobs/4726569006";
+  assert.ok(jobUrlIdentityKeys(embed).includes("num:4726569006"));
+  assert.ok(jobUrlIdentityKeys(embed).includes("slug:6afdf506f170d82b3966fec2"));
+  assert.equal(urlsReferToSameJob(embed, jobright), true);
+  assert.equal(urlsReferToSameJob(embed, posting), true);
+  assert.equal(
+    urlsReferToSameJob(
+      embed,
+      "https://jobright.ai/jobs/info/aaaaaaaaaaaaaaaaaaaaaaaa",
+    ),
+    false,
+  );
+  assert.equal(
+    urlsReferToSameJob(
+      embed,
+      "https://job-boards.greenhouse.io/embed/job_app?for=northbeam&token=1111111111",
+    ),
+    false,
+  );
+  assert.equal(isSpecificJobUrl(embed), true);
 });
 
 test("PDF resume layout removes imported page labels and preserves list numbering and emphasis", () => {

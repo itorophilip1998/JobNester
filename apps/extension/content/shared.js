@@ -38,7 +38,7 @@
     if (!text) return "";
     // Known ATS field titles inside a long blob.
     const known = text.match(
-      /\b(Gender|Are you Hispanic\/Latino\??|Hispanic\/Latino|Race(?:\/Ethnicity)?|Ethnicity|Veteran status|Protected Veteran|Disability(?: status)?|Sexual orientation|Pronouns?|Visa sponsorship|Do you need.*?sponsorship|Country of residence|GitLab username|LinkedIn|Preferred name|Previously worked)\b/i,
+      /\b(Gender|Are you Hispanic\/Latino\??|Hispanic\/Latino|Race(?:\/Ethnicity)?|Ethnicity|Veteran status|Protected Veteran|Disability(?: status)?|Sexual orientation|Pronouns?|Visa sponsorship|Do you need.*?sponsorship|Country of residence|GitLab username|LinkedIn|GitHub|Location \(City\)|Current location|Preferred name|Previously worked)\b/i,
     );
     if (known) return known[1];
     // Prefer the last short line (question usually follows long policy copy).
@@ -82,6 +82,22 @@
     }
     const legend = el.closest("fieldset")?.querySelector("legend");
     if (legend) bits.push(legend.innerText || legend.textContent || "");
+
+    // Lever puts the question title beside the field, not on the input.
+    const fieldWrap = el.closest(".application-field, .application-question");
+    const beside =
+      fieldWrap?.previousElementSibling ||
+      el.closest(".application-field")?.previousElementSibling;
+    if (beside && !beside.contains(el))
+      bits.push(beside.innerText || beside.textContent || "");
+    const question = el.closest(".application-question, li.application-question");
+    if (question) {
+      const clone = question.cloneNode(true);
+      clone
+        .querySelectorAll("input, select, textarea, button, .dropdown-container")
+        .forEach((n) => n.remove());
+      bits.push(clone.innerText || clone.textContent || "");
+    }
 
     // Greenhouse / Lever question wrappers: look for a nearby heading/label.
     const block =
@@ -281,29 +297,64 @@
   };
 
   function optionNodes(el) {
-    const listId = el.getAttribute("aria-controls");
+    const listId =
+      el.getAttribute("aria-controls") || el.getAttribute("aria-owns") || "";
     const list = listId ? document.getElementById(listId) : null;
+    const shell =
+      el.closest(".select-shell, .select__container, .select, .select__control") ||
+      el.parentElement;
+    const menu =
+      shell?.querySelector(".select__menu") ||
+      document.querySelector(".select__menu");
     const scoped = list
-      ? [...list.querySelectorAll('[role="option"]')]
-      : [...document.querySelectorAll('[role="option"]')].filter(
-          (node) => !String(node.id || "").startsWith("iti-"),
-        );
-    return scoped.filter((node) => (node.textContent || "").trim());
+      ? [...list.querySelectorAll('[role="option"], .select__option')]
+      : menu
+        ? [...menu.querySelectorAll('[role="option"], .select__option')]
+        : [];
+    return scoped.filter(
+      (node) =>
+        (node.textContent || "").trim() &&
+        !String(node.id || "").startsWith("iti-"),
+    );
+  }
+
+  function normalizeOption(text) {
+    return String(text || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim();
   }
 
   function matchOption(options, wanted) {
-    const needle = wanted.trim().toLowerCase();
+    const needle = normalizeOption(wanted);
     const yesNo = needle === "yes" || needle === "no";
+    const aliases = [needle];
+    if (/not a protected veteran|not a veteran/.test(needle)) {
+      aliases.push("i am not a protected veteran", "i am not a veteran");
+    }
+    if (/black|african american/.test(needle)) {
+      aliases.push("black or african american", "black");
+    }
+    if (/he him his|him he his|he him/.test(needle)) {
+      aliases.push("he him his", "he him", "him he his");
+    }
+    if (/she her hers|she her/.test(needle)) {
+      aliases.push("she her hers", "she her");
+    }
+    if (/they them theirs|they them/.test(needle)) {
+      aliases.push("they them theirs", "they them");
+    }
     return (
-      options.find((node) => node.textContent.trim().toLowerCase() === needle) ||
+      options.find((node) => normalizeOption(node.textContent) === needle) ||
       options.find((node) =>
-        node.textContent.trim().toLowerCase().startsWith(needle),
+        aliases.some((alias) => normalizeOption(node.textContent) === alias),
       ) ||
-      (!yesNo && needle.length >= 3
-        ? options.find((node) =>
-            node.textContent.trim().toLowerCase().includes(needle),
-          )
-        : null)
+      options.find((node) => {
+        const text = normalizeOption(node.textContent);
+        if (yesNo) return text === needle || text.startsWith(`${needle} `);
+        return needle.length >= 3 && (text.startsWith(needle) || text.includes(needle));
+      }) ||
+      null
     );
   }
 
@@ -331,16 +382,23 @@
 
   async function openCombobox(el) {
     const control = el.closest(".select__control") || el;
+    const shell =
+      el.closest(".select-shell, .select__container, .select") || control;
+    const indicator = shell.querySelector(
+      ".select__dropdown-indicator, .select__indicators",
+    );
     press(control, "mousedown");
     press(control, "mouseup");
     control.click();
+    if (indicator) indicator.click();
     el.focus();
-    await JN.wait(180);
-    if (el.getAttribute("aria-expanded") === "true") return true;
+    await JN.wait(220);
+    if (el.getAttribute("aria-expanded") === "true" || optionNodes(el).length)
+      return true;
     el.dispatchEvent(
       new KeyboardEvent("keydown", { bubbles: true, key: "ArrowDown" }),
     );
-    await JN.wait(180);
+    await JN.wait(220);
     return el.getAttribute("aria-expanded") === "true" || optionNodes(el).length > 0;
   }
 
@@ -349,11 +407,15 @@
     const target = String(wanted).trim();
     if (!target) return false;
     if (el.tagName === "SELECT") {
-      const match = [...el.options].find((opt) => {
-        const text = opt.textContent.trim().toLowerCase();
-        return text === target.toLowerCase() || text.startsWith(target.toLowerCase());
-      });
-      if (!match) return false;
+      const nodes = [...el.options].map((opt) => ({
+        textContent: opt.textContent,
+        value: opt.value,
+      }));
+      const hit = matchOption(nodes, target);
+      const match = hit
+        ? [...el.options].find((opt) => opt.textContent === hit.textContent)
+        : null;
+      if (!match || /^select\b/i.test(match.textContent.trim())) return false;
       el.value = match.value;
       el.dispatchEvent(new Event("change", { bubbles: true }));
       return true;
@@ -369,12 +431,14 @@
     }
 
     await openCombobox(el);
-    if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
-      JN.setNativeValue(el, target);
-    }
-    await JN.wait(220);
+    await JN.wait(180);
 
     let match = matchOption(optionNodes(el), target);
+    if (!match && (el.tagName === "INPUT" || el.tagName === "TEXTAREA")) {
+      JN.setNativeValue(el, target);
+      await JN.wait(220);
+      match = matchOption(optionNodes(el), target);
+    }
     if (!match) {
       await openCombobox(el);
       if (el.tagName === "INPUT") JN.setNativeValue(el, target);
@@ -406,7 +470,103 @@
           shown.includes(needle) ||
           ((needle === "yes" || needle === "no") && shown.startsWith(needle)) ||
           (phoneCountry && /^\+?\d/.test(shown)))) ||
-        (phoneCountry && itiTitle && itiTitle.includes(needle)),
+        (phoneCountry && itiTitle && itiTitle.includes(needle)) ||
+        (shown &&
+          /pronoun|location|city/.test(label) &&
+          shown.includes(needle.split(",")[0].trim())),
+    );
+  };
+
+  function cityQuery(value) {
+    return String(value || "")
+      .split(",")[0]
+      .trim();
+  }
+
+  function placeSuggestionNodes() {
+    return [
+      ...document.querySelectorAll(
+        '[role="option"], .select__option, .dropdown-results > *, .dropdown-location, .pac-item',
+      ),
+    ].filter((node) => (node.textContent || "").trim());
+  }
+
+  JN.isLocationField = function isLocationField(el, label) {
+    const text = label || JN.labelText(el);
+    if (el?.id === "country") return false;
+    return (
+      el?.id === "candidate-location" ||
+      el?.id === "location-input" ||
+      el?.getAttribute?.("data-qa") === "location-input" ||
+      (/\blocation\b|\bcity\b/.test(text) &&
+        !/country|reside in while|plan on residing|ethnicity|race/.test(text))
+    );
+  };
+
+  async function typeLikeUser(el, text) {
+    el.focus();
+    JN.setNativeValue(el, "");
+    for (const ch of String(text || "")) {
+      const next = `${el.value || ""}${ch}`;
+      const proto =
+        el instanceof HTMLTextAreaElement
+          ? HTMLTextAreaElement.prototype
+          : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+      if (setter) setter.call(el, next);
+      else el.value = next;
+      el.dispatchEvent(
+        new InputEvent("input", {
+          bubbles: true,
+          data: ch,
+          inputType: "insertText",
+        }),
+      );
+      el.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: ch }));
+      el.dispatchEvent(new KeyboardEvent("keyup", { bubbles: true, key: ch }));
+      await JN.wait(35);
+    }
+  }
+
+  JN.fillLocationField = async function fillLocationField(el, wanted) {
+    if (!el || !wanted) return false;
+    const target = String(wanted).trim();
+    if (!target || /^select\b/i.test(target)) return false;
+    const current = JN.isCombobox(el) ? JN.comboboxDisplay(el) : el.value;
+    const city = cityQuery(target).toLowerCase();
+    const hiddenNow = document.querySelector("#selected-location");
+    if (
+      current &&
+      city &&
+      current.toLowerCase().includes(city) &&
+      (!hiddenNow || String(hiddenNow.value || "").toLowerCase().includes(city))
+    )
+      return true;
+    if (JN.isCombobox(el) || el.tagName === "SELECT") {
+      const filled = await JN.fillCombobox(el, cityQuery(target) || target);
+      if (filled) return true;
+    }
+    await typeLikeUser(el, cityQuery(target) || target);
+    let match = null;
+    for (let i = 0; i < 8 && !match; i++) {
+      await JN.wait(220);
+      match =
+        matchOption(placeSuggestionNodes(), target) ||
+        matchOption(placeSuggestionNodes(), cityQuery(target));
+    }
+    if (match) {
+      press(match, "mousedown");
+      press(match, "mouseup");
+      match.click();
+      await JN.wait(220);
+    }
+    const shown = (
+      JN.isCombobox(el) ? JN.comboboxDisplay(el) : el.value || ""
+    ).toLowerCase();
+    const hidden = document.querySelector("#selected-location")?.value || "";
+    return Boolean(
+      (hidden && city && hidden.toLowerCase().includes(city)) ||
+        (shown && city && shown.includes(city) && !hiddenNow),
     );
   };
 
@@ -450,6 +610,14 @@
     const text = JN.normalizeKeyPart(label);
     if (!text) return "";
     if (/sponsor|visa/.test(text)) return "visa_sponsorship";
+    if (
+      (/authori[sz]ed to work|work authori[sz]ation|legally authori[sz]ed|eligible to work/.test(
+        text,
+      ) &&
+        !/united kingdom|\buk\b|\bcanada\b/.test(text)) ||
+      /authori[sz]ed to work in (the )?(us|u s|united states)/.test(text)
+    )
+      return "us_work_authorization";
     if (/employment agreement|post employment|restriction/.test(text))
       return "employment_agreements";
     if (/country of residence|current country|where do you (live|reside)/.test(text))
@@ -459,6 +627,16 @@
     if (/phone country|country code|^country$/.test(text)) return "phone_country";
     if (/prefer|preferred name|name you.d prefer/.test(text)) return "preferred_name";
     if (/gitlab username/.test(text)) return "gitlab_username";
+    if (
+      /github/.test(text) &&
+      !/sdk|library|tracking script|npm|cocoapods|describe your part/.test(text)
+    )
+      return "github";
+    if (
+      /^(location city|location|current location|candidate location)$/.test(text) ||
+      /^location city\b/.test(text)
+    )
+      return "location_city";
     if (/linkedin/.test(text)) return "linkedin";
     if (/interview|accessib|adjustment|accommodation/.test(text))
       return "interview_adjustments";
@@ -500,7 +678,8 @@
     const index =
       profile.answerMemoryIndex ||
       JN.indexAnswerMemory(memory);
-    if (index[key]?.value) return index[key].value;
+    if (index[key]?.value && !/^select\b/i.test(index[key].value))
+      return index[key].value;
     const text = JN.normalizeKeyPart(label);
     if (!text) return "";
     // Same family: eeo_gender ↔ older eeo_* blobs that contain "gender".
@@ -513,6 +692,29 @@
       if (!item?.value) continue;
       if (item.key === key) return item.value;
       if (item.key.startsWith(key + "_") || key.startsWith(item.key + "_"))
+        return item.value;
+      if (
+        key === "us_work_authorization" &&
+        /authori[sz]ed to work|work authori[sz]ation/.test(
+          `${item.key} ${JN.normalizeKeyPart(item.label || "")}`,
+        )
+      )
+        return item.value;
+      if (
+        key === "github" &&
+        /github/.test(`${item.key} ${JN.normalizeKeyPart(item.label || "")}`) &&
+        !/sdk|library|tracking script|npm|cocoapods/.test(
+          `${item.key} ${JN.normalizeKeyPart(item.label || "")}`,
+        ) &&
+        /github\.com\//i.test(item.value)
+      )
+        return item.value;
+      if (
+        key === "location_city" &&
+        /location city|current location/.test(
+          `${JN.normalizeKeyPart(item.label || "")} ${String(item.key || "").replace(/_/g, " ")}`,
+        )
+      )
         return item.value;
       const lab = JN.normalizeKeyPart(item.label || "");
       if (lab && text && (lab === text || lab.includes(text) || text.includes(lab))) {
@@ -538,7 +740,7 @@
     function pushAnswer(label, value, kind) {
       const cleanLabel = String(label || "").trim();
       const cleanValue = String(value || "").trim();
-      if (!cleanLabel || !cleanValue || /^select(\.\.\.|…)?$/i.test(cleanValue))
+      if (!cleanLabel || !cleanValue || /^select\b/i.test(cleanValue))
         return;
       if (
         /first name|last name|email|^phone$|resume|cover letter|recaptcha|password/i.test(
@@ -703,6 +905,14 @@
       profile.answerMemoryIndex || JN.indexAnswerMemory(memory);
     const filled = [];
     const filledKeys = new Set();
+    // Race often appears only after Hispanic/Latino is answered.
+    const hispanic = document.querySelector("#hispanic_ethnicity, [id*='hispanic' i]");
+    if (hispanic && JN.isCombobox(hispanic)) {
+      const hispanicLabel = JN.labelText(hispanic);
+      const hispanicWanted = JN.memoryValue(profile, hispanicLabel, company);
+      if (hispanicWanted) await JN.fillCombobox(hispanic, hispanicWanted);
+      await JN.wait(320);
+    }
     const nodes = [
       ...document.querySelectorAll("input, textarea, select, [role='combobox']"),
     ].filter(
@@ -719,6 +929,13 @@
       if (key && filledKeys.has(key)) continue;
       const wanted = JN.memoryValue(profile, label, company);
       if (!wanted) continue;
+      if (JN.isLocationField(el, label)) {
+        if (await JN.fillLocationField(el, wanted)) {
+          filled.push(label.slice(0, 48) || "location");
+          if (key) filledKeys.add(key);
+        }
+        continue;
+      }
       if (JN.isCombobox(el) || el.tagName === "SELECT") {
         if (await JN.fillCombobox(el, wanted)) {
           filled.push(label.slice(0, 48) || "memory");
@@ -769,8 +986,29 @@
     return filled;
   };
 
+  JN.profileWithMemory = async function profileWithMemory(payload) {
+    const profile = { ...(payload.profile || {}) };
+    try {
+      const stored = await chrome.storage.local.get("answerMemoryBank");
+      const local = stored?.answerMemoryBank?.items;
+      if (Array.isArray(local) && local.length) {
+        const merged = new Map(
+          [...(profile.answerMemory || []), ...local].map((item) => [
+            item.key,
+            item,
+          ]),
+        );
+        profile.answerMemory = [...merged.values()];
+      }
+    } catch {
+      /* ignore */
+    }
+    profile.answerMemoryIndex = JN.indexAnswerMemory(profile.answerMemory || []);
+    return profile;
+  };
+
   JN.fillKnownComboboxes = async function fillKnownComboboxes(payload) {
-    const profile = payload.profile || {};
+    const profile = await JN.profileWithMemory(payload);
     const company = payload.job?.company || "";
     const country = profile.country || profile.location || "";
     const filled = [];
@@ -806,10 +1044,79 @@
         } else if (/sponsor|visa/.test(label)) {
           if (profile.needsSponsorship === true) wanted = "Yes";
           if (profile.needsSponsorship === false) wanted = "No";
+        } else if (
+          /authori[sz]ed to work|work authori[sz]ation|legally authori[sz]ed|eligible to work/.test(
+            label,
+          )
+        ) {
+          if (profile.usWorkAuthorized === true) wanted = "Yes";
+        } else if (JN.isLocationField(el, label)) {
+          wanted =
+            JN.memoryValue(profile, "Location (City)", company) ||
+            (/,/.test(profile.location || "") ? profile.location : "");
         }
       }
       if (!wanted) continue;
-      if (await JN.fillCombobox(el, wanted)) filled.push(label.slice(0, 48) || "combobox");
+      const filledOk = JN.isLocationField(el, label)
+        ? await JN.fillLocationField(el, wanted)
+        : await JN.fillCombobox(el, wanted);
+      if (filledOk) filled.push(label.slice(0, 48) || "combobox");
+    }
+    const hispanic = document.querySelector("#hispanic_ethnicity");
+    if (hispanic && !document.querySelector("#race")) {
+      await JN.wait(320);
+      const later = [
+        ...document.querySelectorAll("select, [role='combobox']"),
+      ].filter((el) => !String(el.id || "").startsWith("iti-"));
+      for (const el of later) {
+        const label = JN.labelText(el);
+        const wanted = JN.memoryValue(profile, label, company);
+        if (!wanted) continue;
+        const filledOk = JN.isLocationField(el, label)
+          ? await JN.fillLocationField(el, wanted)
+          : await JN.fillCombobox(el, wanted);
+        if (filledOk) filled.push(label.slice(0, 48) || "combobox");
+      }
+    }
+    return filled;
+  };
+
+  JN.fillKnownTextFields = async function fillKnownTextFields(payload) {
+    const profile = await JN.profileWithMemory(payload);
+    const company = payload.job?.company || "";
+    const github =
+      profile.githubUrl ||
+      JN.memoryValue(profile, "GitHub", company) ||
+      "";
+    const location =
+      JN.memoryValue(profile, "Location (City)", company) ||
+      JN.memoryValue(profile, "Current location", company) ||
+      (/,/.test(profile.location || "") ? profile.location : "");
+    const filled = [];
+    const nodes = [...document.querySelectorAll("input, textarea")].filter(
+      (el) =>
+        JN.isVisible(el) &&
+        el.type !== "hidden" &&
+        el.type !== "file" &&
+        el.type !== "radio" &&
+        el.type !== "checkbox" &&
+        !String(el.id || "").startsWith("iti-"),
+    );
+    for (const el of nodes) {
+      const label = JN.labelText(el);
+      if (
+        github &&
+        /github/.test(label) &&
+        !/sdk|library|tracking script|npm|cocoapods/.test(label) &&
+        !String(el.value || "").trim()
+      ) {
+        JN.setNativeValue(el, github);
+        filled.push("github");
+        continue;
+      }
+      if (location && JN.isLocationField(el, label)) {
+        if (await JN.fillLocationField(el, location)) filled.push("location");
+      }
     }
     return filled;
   };

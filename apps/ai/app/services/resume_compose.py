@@ -41,11 +41,27 @@ async def generate_resume(data: GenerateRequest) -> ResumeResponse:
         if dates:
             lines.append(dates)
         lines.extend([e.text, ""])
+    claims: list[str] = []
+    for item in evidence:
+        for line in item.text.splitlines():
+            cleaned = line.strip(" •-\t")
+            if len(cleaned) >= 36:
+                claims.append(cleaned)
+    ranked = sorted(
+        claims,
+        key=lambda claim: -sum(includes(claim, token) for token in (job.title + " " + job.description).split() if len(token) > 3),
+    )
+    body = ranked[:3] or [e.text for e in evidence[:3]]
+    skill_line = ", ".join(skills[:6]) if skills else ""
+    opening = f"I am applying for the {job.title} role at {job.company}."
+    if skill_line:
+        opening += f" My background includes {skill_line}."
     letter = (
-        f"Dear Hiring Team,\n\nI am applying for {job.title} at {job.company}. "
-        f"My background includes {', '.join(skills[:5])}.\n\n"
-        + "\n\n".join(e.text for e in evidence[:3])
-        + "\n\nI would welcome a conversation about how this experience could support your team."
+        "Dear Hiring Team,\n\n"
+        + opening
+        + "\n\n"
+        + "\n\n".join(body)
+        + f"\n\nI would welcome a conversation about how this experience could support the {job.title} work at {job.company}."
         + f"\n\nBest regards,\n{profile.name}"
     )
     return ResumeResponse(

@@ -1875,6 +1875,38 @@ pre {
   margin: 4px 0 16px;
   font-size: 12px;
 }
+.app-filter-grid,
+.app-log-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 12px;
+  margin: 0 0 16px;
+}
+.app-filter-grid label,
+.app-log-form .field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 11px;
+  color: #9aa0b5;
+}
+.app-filter-grid input,
+.app-filter-grid select,
+.app-log-form input {
+  width: 100%;
+  border: 1px solid #2e303d;
+  border-radius: 7px;
+  background: #14161e;
+  color: inherit;
+  padding: 9px 10px;
+  font-size: 12px;
+}
+.app-log-form {
+  padding: 14px;
+  border: 1px solid #30313f;
+  border-radius: 10px;
+  background: #1a1c27;
+}
 .app-job-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
