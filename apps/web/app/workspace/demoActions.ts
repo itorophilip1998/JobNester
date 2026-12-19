@@ -15,6 +15,7 @@ import {
   scoreAtsFit,
   extractAtsKeywords,
   weaveAtsKeywords,
+  ensureAtsCoverage,
 } from "@jobnester/core";
 
 const DEMO_AI_SOURCES: {
@@ -830,6 +831,12 @@ function demoAction(s: AppState, action: string, d: any): AppState {
     structured = tailored.structured;
     plainText = tailored.plainText;
     atsFit = tailored.atsFit;
+    const covered = ensureAtsCoverage(structured, jdText, keywords);
+    if (covered.changed) {
+      structured = covered.structured;
+      plainText = covered.plainText;
+      atsFit = covered.atsFit;
+    }
     const draft = {
       id: crypto.randomUUID(),
       libraryResumeId: library.id,

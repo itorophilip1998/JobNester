@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ExternalLink,
   FileText,
@@ -33,6 +33,13 @@ import {
 } from "@jobnester/core";
 import { Badge, Button, Modal } from "../../ui/primitives";
 import { apiFetch } from "../../api-client";
+import {
+  applyLinkDataAttrs,
+  applyQueueFrom,
+  handoffApplyToExtension,
+  isJobNesterExtensionInstalled,
+  type ApplyHandoff,
+} from "../../extension-detect";
 
 const API = process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "";
 const DEMO = !API;
@@ -56,9 +63,27 @@ type CrawlJob = Job & {
   crawlKey?: string;
   alreadySaved?: boolean;
   studioDraftId?: string;
+  stage?: string | null;
+  appliedAt?: string | null;
 };
 
 const jobKey = (job: Job) => canonicalUrl(job.url);
+
+function matchScore(job: Job, modeId: string) {
+  const m = job.matches?.[modeId];
+  return m?.cvFit?.score ?? m?.score ?? 0;
+}
+
+function matchWhy(job: Job, modeId: string) {
+  const m = job.matches?.[modeId];
+  return (
+    (m?.cvFit?.strengths?.[0] ? `Strong: ${m.cvFit.strengths[0]}` : "") ||
+    m?.cvFit?.reasons?.[0] ||
+    m?.reasons?.[0] ||
+    (m?.cvFit?.gaps?.[0] ? `Gap: ${m.cvFit.gaps[0]}` : "") ||
+    (m?.gaps?.[0] ? `Gap: ${m.gaps[0]}` : "")
+  );
+}
 
 function posting(job: Job) {
   return {
@@ -191,19 +216,16 @@ export function DiscoverJobs({
     useState<StudioBatchItem | null>(null);
   const [description, setDescription] = useState("");
   const [batchAction, setBatchAction] = useState(false);
-  const [showSaveModal, setShowSaveModal] = useState(false);
-  const [pendingGenerate, setPendingGenerate] = useState<CrawlJob[] | null>(
-    null,
-  );
   const [selectedSourceIds, setSelectedSourceIds] = useState<Set<string>>(
     () =>
       new Set(
-        (s.sources || []).filter((source) => source.enabled).map((x) => x.id),
+        (s.sources || []).map((x) => x.id),
       ),
   );
   const [sourceUrl, setSourceUrl] = useState("");
   const [addingSource, setAddingSource] = useState(false);
   const [showAllSources, setShowAllSources] = useState(false);
+  const [extensionInstalled, setExtensionInstalled] = useState(false);
   const request = useRef<{ key: string; id: string } | null>(null);
   const knownSourceIds = useRef<Set<string>>(new Set());
   const sources = s.sources || [];
@@ -223,26 +245,51 @@ export function DiscoverJobs({
     library.find((resume) => resume.isDefault)?.id ||
     library[0]?.id ||
     "";
-  const displayJobs: CrawlJob[] =
+  const appByJobId = useMemo(() => {
+    const map = new Map<string, (typeof s.applications)[number]>();
+    for (const app of s.applications || []) map.set(app.jobId, app);
+    return map;
+  }, [s.applications]);
+  const appByUrl = useMemo(() => {
+    const map = new Map<string, (typeof s.applications)[number]>();
+    for (const app of s.applications || []) {
+      const job = s.jobs.find((j) => j.id === app.jobId);
+      if (job?.url) map.set(canonicalUrl(job.url), app);
+    }
+    return map;
+  }, [s.applications, s.jobs]);
+
+  function withAppStage(job: CrawlJob): CrawlJob {
+    const app = (job.id && appByJobId.get(job.id)) || appByUrl.get(jobKey(job));
+    if (!app) return job;
+    return {
+      ...job,
+      alreadySaved: true,
+      stage: app.stage,
+      appliedAt: app.appliedAt,
+      studioDraftId: job.studioDraftId || app.studioDraftId || undefined,
+    };
+  }
+
+  const unsortedJobs: CrawlJob[] =
     showResults && crawlJobs.length
-      ? crawlJobs
+      ? crawlJobs.map(withAppStage)
       : showBatchRows
-        ? batch?.items.map((item) => ({
-            ...item.job,
-            alreadySaved: item.saved,
-            studioDraftId: item.draftId || undefined,
-          })) || []
+        ? batch?.items.map((item) =>
+            withAppStage({
+              ...item.job,
+              alreadySaved: item.saved,
+              studioDraftId: item.draftId || undefined,
+            }),
+          ) || []
         : [];
+  const displayJobs: CrawlJob[] = [...unsortedJobs].sort(
+    (a, b) => matchScore(b, modeId) - matchScore(a, modeId),
+  );
   const batchLimit = clampDailyTarget(
     s.settings.dailyTarget ?? DISCOVER_STUDIO_BATCH_LIMIT,
   );
   const selectedJobs = displayJobs.filter((job) => selected.has(jobKey(job)));
-  const unsavedSelected = selectedJobs.filter(
-    (job) => !job.alreadySaved && !batchItems.get(jobKey(job))?.saved,
-  );
-  const savedSelected = selectedJobs.filter(
-    (job) => job.alreadySaved || !!batchItems.get(jobKey(job))?.saved,
-  );
   const regenerableSelected = selectedJobs.filter((job) => {
     const item = batchItems.get(jobKey(job));
     return !!(item?.draftId || job.studioDraftId);
@@ -293,6 +340,13 @@ export function DiscoverJobs({
     };
   }, [batch?.id, batchActive]);
 
+  useEffect(() => {
+    const sync = () => setExtensionInstalled(isJobNesterExtensionInstalled());
+    sync();
+    const timer = window.setInterval(sync, 2000);
+    return () => window.clearInterval(timer);
+  }, []);
+
   const masterResume =
     settings.masterResume ||
     (s.portfolio.resume
@@ -325,9 +379,7 @@ export function DiscoverJobs({
       const firstLoad = knownSourceIds.current.size === 0;
       for (const source of sources) {
         if (knownSourceIds.current.has(source.id)) continue;
-        if (firstLoad) {
-          if (source.enabled) next.add(source.id);
-        } else {
+        if (firstLoad || !knownSourceIds.current.has(source.id)) {
           next.add(source.id);
         }
       }
@@ -595,7 +647,7 @@ export function DiscoverJobs({
       setSelected(
         new Set(
           jobs
-            .filter((j) => !j.alreadySaved)
+            .filter((j) => !j.alreadySaved && j.stage !== "Applied")
             .slice(0, limit)
             .map(jobKey),
         ),
@@ -604,9 +656,8 @@ export function DiscoverJobs({
       if (jobs.length) {
         setError("");
         const unsavedCount = jobs.filter((j) => !j.alreadySaved).length;
-        if (unsavedCount > 0) setShowSaveModal(true);
         notify(
-          `Found ${jobs.length} role${jobs.length === 1 ? "" : "s"} — save before generating resumes`,
+          `Found ${jobs.length} role${jobs.length === 1 ? "" : "s"}, ranked by match — prepare resumes, then Apply`,
         );
       } else {
         const errors = Array.isArray(crawled.sourceErrors)
@@ -661,48 +712,45 @@ export function DiscoverJobs({
     }
   }
 
-  async function saveSelected(opts?: { promptGenerate?: boolean }) {
-    if (!unsavedSelected.length) return;
-    setSaving(true);
-    setError("");
-    const toSave = [...unsavedSelected];
-    try {
-      const result = await act("discovery.keep", {
-        jobs: toSave.map(posting),
-      });
-      if (!result) throw Error("Could not save selected jobs.");
-      const saved = new Set(toSave.map(jobKey));
-      const justSaved = toSave.map((job) => ({
-        ...job,
-        alreadySaved: true,
-      }));
-      setCrawlJobs((jobs) =>
-        jobs.map((job) =>
-          saved.has(jobKey(job)) ? { ...job, alreadySaved: true } : job,
-        ),
-      );
-      setLiveBatch(
-        (current) =>
-          current && {
-            ...current,
-            items: current.items.map((item) =>
-              saved.has(jobKey(item.job)) ? { ...item, saved: true } : item,
-            ),
-          },
-      );
-      setSelected(new Set());
-      setShowSaveModal(false);
-      notify(
-        `Saved ${result.savedIds?.length ?? saved.size} jobs to Applications`,
-      );
-      if (opts?.promptGenerate !== false && justSaved.length && sourceId) {
-        setPendingGenerate(justSaved.slice(0, batchLimit));
+  async function prepareSelected() {
+    const jobs = selectedJobs.slice(0, batchLimit);
+    if (!jobs.length) return;
+    if (!sourceId) {
+      setError("Upload or select a source resume in Studio before generating.");
+      notify("Upload a source resume first.");
+      return;
+    }
+    const unsaved = jobs.filter(
+      (job) =>
+        job.stage !== "Applied" &&
+        !job.alreadySaved &&
+        !batchItems.get(jobKey(job))?.saved,
+    );
+    if (unsaved.length) {
+      setSaving(true);
+      setError("");
+      try {
+        const result = await act("discovery.keep", {
+          jobs: unsaved.map(posting),
+        });
+        if (!result) throw Error("Could not save selected jobs.");
+        const saved = new Set(unsaved.map(jobKey));
+        setCrawlJobs((current) =>
+          current.map((job) =>
+            saved.has(jobKey(job)) ? { ...job, alreadySaved: true } : job,
+          ),
+        );
+      } catch (e) {
+        setError((e as Error).message);
+        notify((e as Error).message);
+        setSaving(false);
+        return;
       }
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
       setSaving(false);
     }
+    await startBatch(
+      jobs.map((job) => ({ ...job, alreadySaved: true })),
+    );
   }
 
   async function startBatch(jobs: CrawlJob[], regenerate = false) {
@@ -716,8 +764,8 @@ export function DiscoverJobs({
       )
       .slice(0, batchLimit);
     if (!eligible.length) {
-      setError("Save selected jobs first, then generate resumes.");
-      notify("Save selected jobs first, then generate resumes.");
+      setError("Prepare selected jobs to save and generate resumes.");
+      notify("Prepare selected jobs to save and generate resumes.");
       return;
     }
     if (eligible.length < jobs.length && !regenerate) {
@@ -804,8 +852,47 @@ export function DiscoverJobs({
   }
 
   function fitOf(job: Job) {
-    const m = job.matches[modeId];
-    return m?.cvFit?.score ?? m?.score ?? 0;
+    return matchScore(job, modeId);
+  }
+
+  function draftIdFor(job: CrawlJob) {
+    const item = batchItems.get(jobKey(job));
+    return item?.draftId || (!item ? job.studioDraftId : undefined);
+  }
+
+  const applyReady: ApplyHandoff[] = [];
+  for (const job of displayJobs) {
+    if (job.stage === "Applied") continue;
+    const draftId = draftIdFor(job);
+    if (!draftId) continue;
+    applyReady.push({
+      url: job.url,
+      draftId,
+      jobId: job.id,
+      title: job.title,
+      company: job.company,
+    });
+  }
+  const nextApply = applyReady[0];
+
+  function handoffFor(job: CrawlJob, draftId?: string) {
+    if (job.stage === "Applied") {
+      const ok = window.confirm(
+        `You already applied to ${job.title} at ${job.company}. Open the apply page again anyway?`,
+      );
+      if (!ok) return null;
+    }
+    const payload = {
+      url: job.url,
+      draftId,
+      jobId: job.id,
+      title: job.title,
+      company: job.company,
+      autoFill: !!draftId && job.stage !== "Applied",
+      queue: applyQueueFrom(applyReady, job.url),
+    };
+    handoffApplyToExtension(payload);
+    return payload;
   }
 
   const locked =
@@ -1165,7 +1252,7 @@ export function DiscoverJobs({
                     ) : (
                       <>
                         <Search size={15} />
-                        Search
+                        Find matching jobs
                       </>
                     )}
                   </Button>
@@ -1187,8 +1274,11 @@ export function DiscoverJobs({
                 {crawlStats
                   ? `Fetched ${crawlStats.crawled} · cleaned ${crawlStats.cleaned} · showing ${crawlJobs.length}`
                   : `${displayJobs.length} jobs`}
-                . Save to Applications first, then generate up to {batchLimit}{" "}
-                resumes per batch.
+                . Ranked by match. Prepare up to {batchLimit} tailored resumes,
+                then click Apply and move to the next role.
+                {extensionInstalled
+                  ? " The extension fills the form as soon as the apply page opens — review, submit, then Next."
+                  : ""}
               </p>
             </div>
             <div className="discover-results-actions">
@@ -1209,6 +1299,55 @@ export function DiscoverJobs({
             </div>
           </div>
           {error && <p className="error-text studio-batch-progress">{error}</p>}
+          {selectedJobs.length > 0 && !batchActive && (
+            <div className="discover-prepare-bar">
+              <div>
+                <strong>
+                  {selectedJobs.length} match
+                  {selectedJobs.length === 1 ? "" : "es"} selected
+                </strong>
+                <p>
+                  One click saves them and revamps a CV for each job description.
+                </p>
+              </div>
+              <Button
+                small
+                disabled={locked || !sourceId}
+                onClick={() => void prepareSelected()}
+              >
+                <Wand2 size={14} aria-hidden="true" />
+                {saving || batchAction ? "Preparing…" : "Save & generate resumes"}
+              </Button>
+            </div>
+          )}
+          {nextApply && !batchActive && (
+            <div className="discover-apply-queue">
+              <div>
+                <strong>
+                  Ready to apply · {applyReady.length} resume
+                  {applyReady.length === 1 ? "" : "s"}
+                </strong>
+                <p>
+                  {nextApply.title} · {nextApply.company}. Click Apply, submit on
+                  the employer site, then Next.
+                </p>
+              </div>
+              <a
+                className="discover-apply-cta"
+                href={nextApply.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                {...applyLinkDataAttrs(nextApply)}
+                onClick={() => handoffApplyToExtension({
+                  ...nextApply,
+                  autoFill: true,
+                  queue: applyQueueFrom(applyReady, nextApply.url),
+                })}
+              >
+                <ExternalLink size={13} /> Apply next
+              </a>
+            </div>
+          )}
           {batch && batchTotal > 0 && (
             <div
               className={`studio-batch-status${batchActive ? " is-active" : ""}`}
@@ -1305,6 +1444,7 @@ export function DiscoverJobs({
                   <th>Company</th>
                   <th>JD</th>
                   <th>Email</th>
+                  <th>Status</th>
                   <th>Apply link</th>
                   <th>Fit</th>
                   <th>Resume</th>
@@ -1316,16 +1456,28 @@ export function DiscoverJobs({
                   const item = batchItems.get(key);
                   const draftId =
                     item?.draftId || (!item ? job.studioDraftId : undefined);
-                  const isSaved = item?.saved || job.alreadySaved;
+                  const isApplied = job.stage === "Applied";
+                  const isSaved =
+                    !isApplied && (item?.saved || job.alreadySaved);
                   const fit = fitOf(job);
+                  const why = matchWhy(job, modeId);
                   const email = job.contactEmail?.trim() || "";
+                  const applyPayload = {
+                    url: job.url,
+                    draftId: draftId || undefined,
+                    jobId: job.id,
+                    title: job.title,
+                    company: job.company,
+                    autoFill: !!draftId && !isApplied,
+                    queue: applyQueueFrom(applyReady, job.url),
+                  };
                   return (
                     <tr key={key}>
                       <td>
                         <input
                           type="checkbox"
                           checked={selected.has(key)}
-                          disabled={locked}
+                          disabled={locked || isApplied}
                           aria-label={`Select ${job.title}`}
                           onChange={() => toggleSelect(key)}
                         />
@@ -1338,7 +1490,6 @@ export function DiscoverJobs({
                         >
                           {job.title}
                         </button>
-                        {isSaved && <Badge tone="green">Saved</Badge>}
                       </td>
                       <td>{job.company}</td>
                       <td>
@@ -1366,20 +1517,62 @@ export function DiscoverJobs({
                         )}
                       </td>
                       <td>
-                        <a
-                          href={job.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="discover-table-link"
-                        >
-                          <ExternalLink size={13} />
-                          Open apply
-                        </a>
+                        {isApplied ? (
+                          <Badge tone="purple">Applied</Badge>
+                        ) : isSaved ? (
+                          <Badge tone="green">Saved</Badge>
+                        ) : (
+                          <span className="discover-table-muted">New</span>
+                        )}
                       </td>
                       <td>
-                        <Badge tone={fit >= 80 ? "green" : "purple"}>
-                          {fit}%
-                        </Badge>
+                        {isApplied ? (
+                          <button
+                            type="button"
+                            className="text-button discover-table-link"
+                            onClick={(event) => {
+                              event.preventDefault();
+                              const payload = handoffFor(job, draftId);
+                              if (payload) window.open(job.url, "_blank");
+                            }}
+                          >
+                            Applied · open again
+                          </button>
+                        ) : draftId ? (
+                          <a
+                            href={job.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="discover-apply-cta"
+                            {...applyLinkDataAttrs(applyPayload)}
+                            onClick={() => handoffFor(job, draftId)}
+                          >
+                            <ExternalLink size={13} />
+                            Apply
+                          </a>
+                        ) : (
+                          <a
+                            href={job.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="discover-table-link"
+                            {...applyLinkDataAttrs(applyPayload)}
+                            onClick={() => handoffFor(job, draftId)}
+                          >
+                            <ExternalLink size={13} />
+                            Open apply
+                          </a>
+                        )}
+                      </td>
+                      <td>
+                        <div className="discover-fit-cell">
+                          <Badge tone={fit >= 80 ? "green" : "purple"}>
+                            {fit}% match
+                          </Badge>
+                          {why ? (
+                            <span className="discover-fit-why">{why}</span>
+                          ) : null}
+                        </div>
                       </td>
                       <td className="studio-batch-cell">
                         {item?.status === "queued" ||
@@ -1503,25 +1696,14 @@ export function DiscoverJobs({
                 ))}
               </select>
               <Button
-                secondary
                 small
-                disabled={locked || !unsavedSelected.length}
-                onClick={() => void saveSelected()}
+                disabled={locked || batchActive || !sourceId || !selectedJobs.length}
+                onClick={() => void prepareSelected()}
               >
-                {saving ? "Saving…" : "Save selected"}
-              </Button>
-              <Button
-                small
-                disabled={
-                  locked ||
-                  batchActive ||
-                  !sourceId ||
-                  !savedSelected.length ||
-                  unsavedSelected.length > 0
-                }
-                onClick={() => void startBatch(savedSelected)}
-              >
-                <Wand2 size={14} aria-hidden="true" /> Generate resumes
+                <Wand2 size={14} aria-hidden="true" />{" "}
+                {saving || batchAction
+                  ? "Preparing…"
+                  : "Save & generate resumes"}
               </Button>
               <Button
                 small
@@ -1539,10 +1721,9 @@ export function DiscoverJobs({
                   ? ` (${regenerableSelected.length})`
                   : ""}
               </Button>
-              {unsavedSelected.length > 0 && (
+              {!sourceId && (
                 <span className="discover-table-muted">
-                  Save {unsavedSelected.length} job
-                  {unsavedSelected.length === 1 ? "" : "s"} before generating
+                  Upload a source resume in Studio first
                 </span>
               )}
               {batchActive && (
@@ -1586,82 +1767,6 @@ export function DiscoverJobs({
               Generate resume
             </Button>
           </form>
-        </Modal>
-      )}
-      {showSaveModal && unsavedSelected.length > 0 && (
-        <Modal
-          title="Save jobs"
-          description={`Save ${unsavedSelected.length} selected job${
-            unsavedSelected.length === 1 ? "" : "s"
-          } to Applications, then generate tailored resumes.`}
-          onClose={() => setShowSaveModal(false)}
-        >
-          <div className="form-stack">
-            <p className="muted">
-              Up to {batchLimit} jobs per batch (Settings). You can adjust the
-              selection in the table before saving.
-            </p>
-            {error && <p className="error-text">{error}</p>}
-            <div className="form-actions-row">
-              <Button
-                secondary
-                disabled={locked || saving}
-                onClick={() => setShowSaveModal(false)}
-              >
-                Dismiss
-              </Button>
-              <Button
-                disabled={locked || saving || !unsavedSelected.length}
-                onClick={() => void saveSelected({ promptGenerate: true })}
-              >
-                {saving ? "Saving…" : "Save jobs"}
-              </Button>
-            </div>
-          </div>
-        </Modal>
-      )}
-      {pendingGenerate && pendingGenerate.length > 0 && (
-        <Modal
-          title="Generate resumes for all"
-          description={`Create tailored resumes for ${pendingGenerate.length} saved job${
-            pendingGenerate.length === 1 ? "" : "s"
-          }.`}
-          onClose={() => setPendingGenerate(null)}
-        >
-          <div className="form-stack">
-            {!sourceId && (
-              <p className="error-text">
-                Upload or select a source resume in Studio before generating.
-              </p>
-            )}
-            {error && <p className="error-text">{error}</p>}
-            <div className="form-actions-row">
-              <Button
-                secondary
-                disabled={locked || batchAction}
-                onClick={() => setPendingGenerate(null)}
-              >
-                Later
-              </Button>
-              <Button
-                disabled={
-                  locked ||
-                  batchAction ||
-                  batchActive ||
-                  !sourceId ||
-                  !pendingGenerate.length
-                }
-                onClick={() => {
-                  const jobs = pendingGenerate;
-                  setPendingGenerate(null);
-                  void startBatch(jobs);
-                }}
-              >
-                <Wand2 size={14} aria-hidden="true" />{" "}
-                {batchAction ? "Starting…" : "Generate resumes"}
-              </Button>
-            </div>
-          </div>
         </Modal>
       )}
     </div>
