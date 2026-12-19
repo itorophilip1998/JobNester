@@ -54,7 +54,7 @@ const POSTED_OPTIONS: { value: PostedWithin; label: string }[] = [
 
 const LOADING_STEPS = [
   "Reading your title, notes, and filters",
-  "Crawling employer boards",
+  "Searching selected job sources",
   "Matching workplace & keywords",
   "Ranking & preparing results",
 ] as const;
@@ -68,6 +68,26 @@ type CrawlJob = Job & {
 };
 
 const jobKey = (job: Job) => canonicalUrl(job.url);
+
+function careerUrlsFromText(text: string) {
+  const found = String(text || "").match(
+    /https?:\/\/[^\s<>"']+|www\.[^\s<>"']+|(?:^|[\s(,])((?:www\.)?(?:linkedin\.com|indeed\.com|jobright\.ai)(?:\/[^\s<>"']*)?)/gi,
+  );
+  if (!found) return [] as string[];
+  const out: string[] = [];
+  for (const raw of found) {
+    const cleaned = raw.replace(/^[,\s(]+/, "").replace(/[),.;]+$/g, "");
+    const href = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
+    try {
+      const url = new URL(href);
+      if (url.username || url.password) continue;
+      if (!out.includes(url.toString())) out.push(url.toString());
+    } catch {
+      /* skip */
+    }
+  }
+  return out;
+}
 
 function matchScore(job: Job, modeId: string) {
   const m = job.matches?.[modeId];
@@ -195,6 +215,7 @@ export function DiscoverJobs({
   );
   const resumeInput = useRef<HTMLInputElement>(null);
   const recognitionRef = useRef<SpeechRec | null>(null);
+  const seenBatchReady = useRef(0);
   const [uploading, setUploading] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -207,7 +228,12 @@ export function DiscoverJobs({
   const [crawlStats, setCrawlStats] = useState<{
     crawled: number;
     cleaned: number;
+    siteTotal: number;
+    skippedApplied: number;
   } | null>(null);
+  const [sourceStats, setSourceStats] = useState<
+    Record<string, { fetched: number; total: number }>
+  >({});
   const [error, setError] = useState("");
   const [liveBatch, setLiveBatch] = useState<StudioBatch | null>(null);
   const [showBatchRows, setShowBatchRows] = useState(true);
@@ -260,14 +286,26 @@ export function DiscoverJobs({
   }, [s.applications, s.jobs]);
 
   function withAppStage(job: CrawlJob): CrawlJob {
-    const app = (job.id && appByJobId.get(job.id)) || appByUrl.get(jobKey(job));
-    if (!app) return job;
+    const saved =
+      (job.id && s.jobs.find((row) => row.id === job.id)) ||
+      s.jobs.find((row) => canonicalUrl(row.url) === jobKey(job));
+    const savedFit = saved?.matches?.[modeId]?.cvFit;
+    const merged: CrawlJob = saved
+      ? {
+          ...job,
+          id: job.id && !String(job.id).startsWith("crawl-") ? job.id : saved.id,
+          matches: savedFit ? saved.matches : job.matches,
+        }
+      : job;
+    const app =
+      (merged.id && appByJobId.get(merged.id)) || appByUrl.get(jobKey(merged));
+    if (!app) return merged;
     return {
-      ...job,
+      ...merged,
       alreadySaved: true,
       stage: app.stage,
       appliedAt: app.appliedAt,
-      studioDraftId: job.studioDraftId || app.studioDraftId || undefined,
+      studioDraftId: merged.studioDraftId || app.studioDraftId || undefined,
     };
   }
 
@@ -283,9 +321,9 @@ export function DiscoverJobs({
             }),
           ) || []
         : [];
-  const displayJobs: CrawlJob[] = [...unsortedJobs].sort(
-    (a, b) => matchScore(b, modeId) - matchScore(a, modeId),
-  );
+  const displayJobs: CrawlJob[] = [...unsortedJobs]
+    .filter((job) => job.stage !== "Applied")
+    .sort((a, b) => matchScore(b, modeId) - matchScore(a, modeId));
   const batchLimit = clampDailyTarget(
     s.settings.dailyTarget ?? DISCOVER_STUDIO_BATCH_LIMIT,
   );
@@ -339,6 +377,11 @@ export function DiscoverJobs({
       window.clearInterval(timer);
     };
   }, [batch?.id, batchActive]);
+
+  useEffect(() => {
+    if (batchReady > seenBatchReady.current && onReload) void onReload();
+    seenBatchReady.current = batchReady;
+  }, [batchReady, onReload]);
 
   useEffect(() => {
     const sync = () => setExtensionInstalled(isJobNesterExtensionInstalled());
@@ -542,45 +585,50 @@ export function DiscoverJobs({
     setSelectedSourceIds(new Set());
   }
 
+  async function addCareerUrl(rawUrl: string) {
+    const url = rawUrl.trim();
+    if (!url) {
+      notify("Paste a careers or job URL first.");
+      return [] as string[];
+    }
+    const result = await act("source.add", { url });
+    if (!result) {
+      throw Error(
+        "Could not reach the API to add that source. Try again in a moment.",
+      );
+    }
+    const added = Array.isArray(result.sources) ? result.sources : [];
+    if (!added.length && !(result.count > 0)) {
+      throw Error(
+        result.note ||
+          "Could not fetch jobs from that URL. Try Jobright, LinkedIn, Indeed, a company careers page, or a Greenhouse, Lever, or Ashby board link.",
+      );
+    }
+    const ids = added.map((source: { id?: string }) => source?.id).filter(Boolean) as string[];
+    if (ids.length) {
+      setSelectedSourceIds((prev) => {
+        const next = new Set(prev);
+        for (const id of ids) next.add(id);
+        return next;
+      });
+    }
+    if (onReload) await onReload();
+    return ids;
+  }
+
   async function addSourceFromUrl() {
     const url = sourceUrl.trim();
     if (!url) {
-      notify("Paste a careers or job board URL first.");
+      notify("Paste a careers or job URL first.");
       return;
     }
     setAddingSource(true);
     setError("");
     try {
-      const result = await act("source.add", { url });
-      // act() already toasted transport/API failures when result is null.
-      if (!result) {
-        setError(
-          "Could not reach the API to add that source. Try again in a moment.",
-        );
-        return;
-      }
-      const added = Array.isArray(result.sources) ? result.sources : [];
-      if (!added.length && !(result.count > 0)) {
-        const reason =
-          result.note ||
-          "Could not create a source from that URL. Try a Greenhouse, Lever, or Ashby board link.";
-        setError(reason);
-        notify(reason);
-        return;
-      }
-      if (added.length) {
-        setSelectedSourceIds((prev) => {
-          const next = new Set(prev);
-          for (const source of added) if (source?.id) next.add(source.id);
-          return next;
-        });
-      }
+      const ids = await addCareerUrl(url);
       setSourceUrl("");
-      notify(
-        result.note ||
-          `Added ${added[0]?.company || "employer source"} — selected for search`,
-      );
-      if (onReload) await onReload();
+      notify("Fetching jobs from that URL…");
+      await scan(ids.length ? ids : undefined, url);
     } catch (e) {
       setError((e as Error).message);
       notify((e as Error).message);
@@ -589,26 +637,46 @@ export function DiscoverJobs({
     }
   }
 
-  async function scan() {
+  async function scan(sourceIdsOverride?: string[], jobUrl = "") {
     setError("");
-    if (!selectedSourceIds.size) {
-      setError("Select at least one employer source before searching.");
-      notify("Select at least one employer source before searching.");
-      return;
-    }
+    let sourceIds = sourceIdsOverride?.length
+      ? sourceIdsOverride
+      : [...selectedSourceIds];
+    const pastedUrls = [
+      ...careerUrlsFromText(jobUrl),
+      ...careerUrlsFromText(sourceUrl),
+      ...careerUrlsFromText(prompt),
+    ];
     setScanning(true);
     setShowResults(false);
     setShowBatchRows(false);
     setCrawlJobs([]);
     setSelected(new Set());
     setCrawlStats(null);
+    setSourceStats({});
     setLoadStep(0);
     setLoadLabel("Reading your search intent…");
     try {
+      if (!sourceIdsOverride?.length && pastedUrls.length) {
+        setLoadLabel("Matching that URL to a job source…");
+        const addedIds: string[] = [];
+        for (const url of pastedUrls.slice(0, 3)) {
+          addedIds.push(...(await addCareerUrl(url)));
+        }
+        if (addedIds.length) {
+          sourceIds = [...new Set(addedIds)];
+          setSourceUrl("");
+        }
+      }
+      if (!sourceIds.length) {
+        setError("Select at least one source, or paste a careers or job-site URL.");
+        notify("Select at least one source, or paste a careers or job-site URL.");
+        return;
+      }
       setLoadStep(1);
       setLoadLabel(
-        `Crawling ${selectedSourceIds.size} selected employer board${
-          selectedSourceIds.size === 1 ? "" : "s"
+        `Crawling ${sourceIds.length} employer board${
+          sourceIds.length === 1 ? "" : "s"
         }…`,
       );
       const crawled = await act("discovery.crawl", {
@@ -617,7 +685,8 @@ export function DiscoverJobs({
         prompt,
         postedWithin,
         modeId,
-        sourceIds: [...selectedSourceIds],
+        sourceIds,
+        jobUrl: pastedUrls[0] || "",
       });
       if (!crawled) throw Error("Could not crawl job boards.");
       setLoadStep(2);
@@ -632,14 +701,30 @@ export function DiscoverJobs({
       const jobs: CrawlJob[] = Array.isArray(crawled.jobs)
         ? [
             ...new Map<string, CrawlJob>(
-              crawled.jobs.map((job: CrawlJob) => [jobKey(job), job]),
+              crawled.jobs
+                .filter((job: CrawlJob) => job.stage !== "Applied")
+                .map((job: CrawlJob) => [jobKey(job), job]),
             ).values(),
           ]
         : [];
       setCrawlJobs(jobs);
+      const nextSourceStats: Record<string, { fetched: number; total: number }> =
+        {};
+      if (Array.isArray(crawled.sourceStats)) {
+        for (const row of crawled.sourceStats) {
+          if (!row?.id) continue;
+          nextSourceStats[row.id] = {
+            fetched: Number(row.fetched || 0),
+            total: Number(row.total || row.fetched || 0),
+          };
+        }
+      }
+      setSourceStats(nextSourceStats);
       setCrawlStats({
         crawled: Number(crawled.crawled || jobs.length),
         cleaned: Number(crawled.cleaned || jobs.length),
+        siteTotal: Number(crawled.siteTotal || crawled.crawled || jobs.length),
+        skippedApplied: Number(crawled.skippedApplied || 0),
       });
       const limit = clampDailyTarget(
         s.settings.dailyTarget ?? DISCOVER_STUDIO_BATCH_LIMIT,
@@ -652,14 +737,20 @@ export function DiscoverJobs({
             .map(jobKey),
         ),
       );
-      setShowResults(true);
       if (jobs.length) {
+        setShowResults(true);
         setError("");
-        const unsavedCount = jobs.filter((j) => !j.alreadySaved).length;
         notify(
-          `Found ${jobs.length} role${jobs.length === 1 ? "" : "s"}, ranked by match — prepare resumes, then Apply`,
+          `Fetched ${Number(crawled.crawled || jobs.length).toLocaleString()} of ${Number(crawled.siteTotal || crawled.crawled || jobs.length).toLocaleString()} jobs · showing ${jobs.length} new role${jobs.length === 1 ? "" : "s"}`,
+        );
+      } else if (Number(crawled.skippedApplied || 0) > 0) {
+        setShowResults(true);
+        setError("");
+        notify(
+          `Fetched ${Number(crawled.crawled || 0).toLocaleString()} of ${Number(crawled.siteTotal || crawled.crawled || 0).toLocaleString()} jobs · already applied roles were left out`,
         );
       } else {
+        setShowResults(false);
         const errors = Array.isArray(crawled.sourceErrors)
           ? crawled.sourceErrors
               .map((e: { company: string; message: string }) => e.company)
@@ -897,7 +988,8 @@ export function DiscoverJobs({
 
   const locked =
     scanning || uploading || busy || saving || batchAction || addingSource;
-  const hasMatches = !scanning && displayJobs.length > 0;
+  const hasMatches =
+    !scanning && showResults && (displayJobs.length > 0 || !!crawlStats);
 
   return (
     <div className="discover-jobs discover-fill">
@@ -1092,6 +1184,7 @@ export function DiscoverJobs({
               <ul className="discover-source-list">
                 {visibleSources.map((source) => {
                   const checked = selectedSourceIds.has(source.id);
+                  const stats = sourceStats[source.id];
                   return (
                     <li key={source.id}>
                       <button
@@ -1110,7 +1203,9 @@ export function DiscoverJobs({
                             {source.company}
                           </span>
                           <small>
-                            {source.provider} · {source.board}
+                            {stats
+                              ? `${stats.fetched.toLocaleString()} fetched of ${stats.total.toLocaleString()}`
+                              : `${source.provider} · ${source.board}`}
                           </small>
                         </span>
                       </button>
@@ -1120,7 +1215,7 @@ export function DiscoverJobs({
               </ul>
             ) : (
               <p className="muted discover-sources-empty">
-                No boards yet — paste a careers URL below to add one.
+                No sources yet — paste Jobright, LinkedIn, Indeed, or a careers URL.
               </p>
             )}
             {sources.length > 8 && (
@@ -1137,7 +1232,7 @@ export function DiscoverJobs({
             )}
             <div className="discover-source-add">
               <label className="discover-source-url-label" htmlFor="discover-source-url">
-                Add source by URL
+                Fetch jobs from a careers or job-site URL
               </label>
               <div className="discover-source-url-row">
                 <input
@@ -1145,7 +1240,7 @@ export function DiscoverJobs({
                   className="discover-source-url-input"
                   value={sourceUrl}
                   disabled={locked}
-                  placeholder="https://job-boards.greenhouse.io/… or jobs.ashbyhq.com/…"
+                  placeholder="https://jobright.ai/ or linkedin.com or indeed.com"
                   onChange={(e) => setSourceUrl(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") {
@@ -1159,27 +1254,27 @@ export function DiscoverJobs({
                   disabled={locked || !sourceUrl.trim()}
                   onClick={() => void addSourceFromUrl()}
                 >
-                  {addingSource ? (
+                  {addingSource || scanning ? (
                     <>
                       <Loader2
                         className="studio-batch-spin"
                         size={14}
                         aria-hidden="true"
                       />
-                      Saving…
+                      Fetching…
                     </>
                   ) : (
                     <>
-                      <Plus size={14} aria-hidden="true" />
-                      Save
+                      <Search size={14} aria-hidden="true" />
+                      Fetch jobs
                     </>
                   )}
                 </Button>
               </div>
               <p className="discover-source-url-hint">
-                Use a Greenhouse, Lever, or Ashby board URL. Aggregators like
-                Jobright/LinkedIn aren’t crawlable — paste the company apply
-                link from a listing instead.
+                Paste Jobright, LinkedIn, Indeed, a company careers page, or a
+                Greenhouse/Lever/Ashby board. JobNester searches that site with
+                your title and fetches the jobs.
               </p>
             </div>
           </section>
@@ -1192,7 +1287,7 @@ export function DiscoverJobs({
                 value={prompt}
                 disabled={locked}
                 maxLength={4000}
-                placeholder="Add search notes, paste a link, or tap the mic to speak"
+                placeholder="Add search notes, paste a careers URL, or tap the mic to speak"
                 onChange={(e) => setPrompt(e.target.value)}
                 onKeyDown={(e) => {
                   if (
@@ -1272,7 +1367,11 @@ export function DiscoverJobs({
               <h2>{showResults ? "Crawled listings" : "Resume batch"}</h2>
               <p>
                 {crawlStats
-                  ? `Fetched ${crawlStats.crawled} · cleaned ${crawlStats.cleaned} · showing ${crawlJobs.length}`
+                  ? `Fetched ${crawlStats.crawled.toLocaleString()} of ${crawlStats.siteTotal.toLocaleString()} jobs on the selected sites · showing ${displayJobs.length} new role${displayJobs.length === 1 ? "" : "s"}${
+                      crawlStats.skippedApplied
+                        ? ` · hid ${crawlStats.skippedApplied} already applied`
+                        : ""
+                    }`
                   : `${displayJobs.length} jobs`}
                 . Ranked by match. Prepare up to {batchLimit} tailored resumes,
                 then click Apply and move to the next role.
@@ -1290,6 +1389,7 @@ export function DiscoverJobs({
                   setCrawlJobs([]);
                   setSelected(new Set());
                   setCrawlStats(null);
+                  setSourceStats({});
                   setShowResults(false);
                   setShowBatchRows(false);
                 }}
@@ -1498,6 +1598,16 @@ export function DiscoverJobs({
                           target="_blank"
                           rel="noreferrer"
                           className="discover-table-link"
+                          {...applyLinkDataAttrs({
+                            ...applyPayload,
+                            autoFill: false,
+                          })}
+                          onClick={() =>
+                            handoffApplyToExtension({
+                              ...applyPayload,
+                              autoFill: false,
+                            })
+                          }
                         >
                           <ExternalLink size={13} />
                           View JD
