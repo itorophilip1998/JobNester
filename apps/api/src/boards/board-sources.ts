@@ -1,10 +1,15 @@
-import type { Source } from "@jobnester/core";
+import {
+  isSearchProvider,
+  type SearchProvider,
+  type Source,
+  type SourceProvider,
+} from "@jobnester/core";
 
 export type BoardProvider = "greenhouse" | "lever" | "ashby";
 
 export type BoardSpec = {
   company: string;
-  provider: BoardProvider;
+  provider: SourceProvider;
   board: string;
 };
 
@@ -93,6 +98,164 @@ export function isAggregatorHost(host: string): boolean {
   );
 }
 
+export function searchProviderFromHost(host: string): SearchProvider | null {
+  const clean = host.replace(/^www\./, "").toLowerCase();
+  if (/(^|\.)linkedin\.com$/i.test(clean)) return "linkedin";
+  if (/(^|\.)indeed\.com$/i.test(clean) || /(^|\.)simplyhired\.com$/i.test(clean))
+    return "indeed";
+  if (/(^|\.)jobright\.ai$/i.test(clean)) return "jobright";
+  return null;
+}
+
+export function isSearchableAggregatorHost(host: string): boolean {
+  return !!searchProviderFromHost(host);
+}
+
+const SEARCH_COMPANY: Record<SearchProvider, string> = {
+  linkedin: "LinkedIn",
+  indeed: "Indeed",
+  jobright: "Jobright",
+};
+
+function slugQuery(value: string) {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 80);
+}
+
+/** Turn a LinkedIn / Indeed / Jobright URL into a searchable source. */
+export function parseSearchSource(raw: string): BoardSpec | null {
+  const text = (raw || "").trim();
+  if (!text) return null;
+  let url: URL;
+  try {
+    url = new URL(/^https?:\/\//i.test(text) ? text : `https://${text}`);
+  } catch {
+    return null;
+  }
+  if (url.username || url.password) return null;
+  const provider = searchProviderFromHost(url.hostname);
+  if (!provider) return null;
+  const keywords =
+    url.searchParams.get("keywords") ||
+    url.searchParams.get("q") ||
+    url.searchParams.get("query") ||
+    "";
+  const board = slugQuery(keywords) || "search";
+  return {
+    company: SEARCH_COMPANY[provider],
+    provider,
+    board: /^[a-z0-9-]{1,80}$/.test(board) ? board : "search",
+  };
+}
+
+export function isSearchBoard(spec: { provider: string }): boolean {
+  return isSearchProvider(spec.provider);
+}
+
+const HOST_SKIP = new Set([
+  "www",
+  "www2",
+  "jobs",
+  "job",
+  "careers",
+  "career",
+  "boards",
+  "board",
+  "apply",
+  "applications",
+  "recruiting",
+  "talent",
+  "hire",
+  "hiring",
+]);
+const TLD_SKIP = new Set([
+  "com",
+  "io",
+  "ai",
+  "co",
+  "uk",
+  "jobs",
+  "net",
+  "org",
+  "app",
+  "dev",
+  "hr",
+]);
+
+export function extractCareerUrls(text: string): string[] {
+  const found = String(text || "").match(
+    /https?:\/\/[^\s<>"']+|www\.[^\s<>"']+|(?:^|[\s(,])((?:www\.)?(?:linkedin\.com|indeed\.com|jobright\.ai|simplyhired\.com)(?:\/[^\s<>"']*)?)/gi,
+  );
+  if (!found) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of found) {
+    const cleaned = raw.replace(/^[,\s(]+/, "").replace(/[),.;]+$/g, "");
+    const href = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
+    try {
+      const url = new URL(href);
+      if (url.username || url.password) continue;
+      const key = url.toString();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(key);
+    } catch {
+      /* skip */
+    }
+  }
+  return out;
+}
+
+/** Brand slugs inferred from a company careers host or path. */
+export function careerBoardCandidates(raw: string): string[] {
+  const text = (raw || "").trim();
+  if (!text) return [];
+  let url: URL;
+  try {
+    url = new URL(/^https?:\/\//i.test(text) ? text : `https://${text}`);
+  } catch {
+    return [];
+  }
+  const host = url.hostname.toLowerCase().replace(/^www\./, "");
+  if (isAggregatorHost(host)) return [];
+  const labels = host.split(".").filter(Boolean);
+  const slugs: string[] = [];
+  const add = (value: string) => {
+    const slug = value.toLowerCase().replace(/[^a-z0-9_-]/g, "");
+    if (slug.length >= 2 && slug.length <= 100 && !slugs.includes(slug))
+      slugs.push(slug);
+  };
+  for (const label of labels) {
+    if (HOST_SKIP.has(label) || TLD_SKIP.has(label)) continue;
+    add(label);
+  }
+  const pathBoard = url.pathname.match(
+    /^\/(?:careers?|jobs?|openings?|positions?)\/([a-zA-Z0-9_-]{2,100})/i,
+  );
+  if (pathBoard?.[1] && !/^\d+$/.test(pathBoard[1])) add(pathBoard[1]);
+  const embedFor = url.searchParams.get("for");
+  if (embedFor) add(embedFor);
+  return slugs.slice(0, 4);
+}
+
+export function greenhouseJobId(raw: string): string {
+  try {
+    const url = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+    const host = url.hostname.toLowerCase().replace(/^www\./, "");
+    const ghJid =
+      url.searchParams.get("gh_jid") ||
+      (/greenhouse\.io$/i.test(host) ? url.searchParams.get("token") || "" : "");
+    if (/^\d{4,}$/.test(ghJid)) return ghJid;
+    const pathId = url.pathname.match(/\/(?:listing|jobs?)\/(\d{4,})(?:\/|$)/i);
+    return pathId?.[1] || "";
+  } catch {
+    return "";
+  }
+}
+
 export function parseBoardUrl(raw: string): BoardSpec | null {
   const text = (raw || "").trim();
   if (!text) return null;
@@ -105,12 +268,21 @@ export function parseBoardUrl(raw: string): BoardSpec | null {
   const host = url.hostname.toLowerCase().replace(/^www\./, "");
   const path = url.pathname.replace(/\/+$/, "");
 
+  const embedFor = url.searchParams.get("for");
+  if (embedFor && /greenhouse\.io$/i.test(host) && /^[a-zA-Z0-9_-]+$/.test(embedFor)) {
+    return {
+      company: humanizeBoard(embedFor),
+      provider: "greenhouse",
+      board: embedFor,
+    };
+  }
+
   // https://boards.greenhouse.io/{board}
   // https://job-boards.greenhouse.io/{board}/jobs/{id}?…
   let m = /^(?:job-)?boards\.greenhouse\.io$/i.test(host)
     ? path.match(/^\/([a-zA-Z0-9_-]+)/)
     : null;
-  if (m) {
+  if (m && !/^(embed|jobs)$/i.test(m[1])) {
     return {
       company: humanizeBoard(m[1]),
       provider: "greenhouse",
