@@ -110,6 +110,7 @@ Hetzner + Caddy, same edge pattern as myodd: Compose keeps web/API/AI/Postgres/R
 2. Copy `.env.production.example` to `/opt/jobnester/.env` and fill secrets. Set `NEXT_PUBLIC_API_URL` to the public origin (the IP or `https://yourdomain.com`) so the browser stays same-origin. Set `TRUST_PROXY=1`.
 3. Sync the repo to `/opt/jobnester` (never overwrite the server `.env`), then run `bash scripts/deploy-remote.sh`.
 4. When DNS is live, set `DOMAIN`, `ACME_EMAIL`, and the `https://` origins in the server `.env`, then redeploy. Caddy then issues Let's Encrypt certificates.
+5. Auto-deploy: push or merge to `production`. GitHub Actions syncs code to `/opt/jobnester`, runs `scripts/deploy-remote.sh`, then checks `https://<host>/api/health`. Required repository secrets: `HETZNER_SSH_KEY`, `HETZNER_HOST`, `HETZNER_USER`, optional `HETZNER_DEPLOY_PATH`. Manual deploys can also be started from the `Deploy production` workflow.
 
 Keep the Python service internal; only API and worker should call its private endpoints. AI_SERVICE_TOKEN protects those calls. Public portfolio origins belong in PUBLIC_PORTFOLIO_ORIGINS. Use the same public origin for the dashboard and API so OAuth cookies stay same-site.
 
