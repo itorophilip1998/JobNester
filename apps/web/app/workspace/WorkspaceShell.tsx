@@ -292,6 +292,13 @@ export default function Workspace({
   stateRef.current = s;
   const [loaded, setLoaded] = useState(false);
   const [authenticated, setAuthenticated] = useState(DEMO);
+  const authenticatedRef = React.useRef(authenticated);
+  authenticatedRef.current = authenticated;
+  /** Distinguishes true sign-in from session/API recovery so login glitches never dump users on the marketing gate. */
+  const [authGate, setAuthGate] = useState<
+    "ok" | "need-sign-in" | "session" | "offline"
+  >(DEMO ? "ok" : "offline");
+  const [loadError, setLoadError] = useState("");
   const [page, setPage] = useState(initialPage);
   const [mode, setMode] = useState("fullstack");
   const [query, setQuery] = useState("");
@@ -343,12 +350,16 @@ export default function Workspace({
           localStorage.getItem("jobnester-demo-ai-configured") === "1";
         setS(next);
       }
+      setAuthGate("ok");
+      setLoadError("");
       setLoaded(true);
       return;
     }
     if (!auth.ready) return;
     if (!auth.signedIn) {
       setAuthenticated(false);
+      setAuthGate("need-sign-in");
+      setLoadError("");
       setLoaded(true);
       return;
     }
@@ -356,6 +367,10 @@ export default function Workspace({
       const r = await apiFetch(`${API}/api/state`, { credentials: "include" });
       if (r.status === 401) {
         setAuthenticated(false);
+        setAuthGate("session");
+        setLoadError(
+          "Your session could not be verified with the API. Sign in again, or retry in a moment.",
+        );
         setLoaded(true);
         return;
       }
@@ -365,8 +380,19 @@ export default function Workspace({
         );
       setS(await r.json());
       setAuthenticated(true);
+      setAuthGate("ok");
+      setLoadError("");
     } catch (e) {
-      notify((e as Error).message);
+      const message =
+        (e as Error).message || "Workspace temporarily unavailable.";
+      setLoadError(message);
+      if (authenticatedRef.current) {
+        // Soft-fail: keep the workspace mounted; toast and retry in background.
+        notify(message);
+      } else {
+        setAuthenticated(false);
+        setAuthGate("offline");
+      }
     } finally {
       setLoaded(true);
     }
@@ -374,6 +400,24 @@ export default function Workspace({
   useEffect(() => {
     load();
   }, [load]);
+  useEffect(() => {
+    if (DEMO || !loaded || authGate === "need-sign-in") return;
+    if (authGate === "ok" && !loadError) return;
+    const t = setTimeout(
+      () => {
+        void load();
+      },
+      authGate === "session" ? 8000 : 4000,
+    );
+    return () => clearTimeout(t);
+  }, [authGate, loadError, loaded, load]);
+  useEffect(() => {
+    if (DEMO || !loaded || authGate !== "need-sign-in") return;
+    const next = encodeURIComponent(
+      `${window.location.pathname}${window.location.search}`,
+    );
+    window.location.replace(`/sign-in?redirect_url=${next}`);
+  }, [authGate, loaded]);
   useEffect(() => {
     if (DEMO && loaded) {
       try {
@@ -391,6 +435,28 @@ export default function Workspace({
       load();
     }, 15000);
     return () => clearInterval(t);
+  }, [authenticated, load]);
+  useEffect(() => {
+    if (DEMO || !authenticated) return;
+    function onMarked(event: MessageEvent) {
+      const data = event.data;
+      if (
+        !data ||
+        data.source !== "jobnester-extension" ||
+        data.type !== "APPLICATION_MARKED_APPLIED"
+      )
+        return;
+      void load();
+    }
+    function onVisible() {
+      if (document.visibilityState === "visible") void load();
+    }
+    window.addEventListener("message", onMarked);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("message", onMarked);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [authenticated, load]);
   async function act(
     action: string,
@@ -754,44 +820,56 @@ export default function Workspace({
       </article>
     );
   };
-  if (!loaded)
+  if (!loaded || authGate === "need-sign-in")
     return (
       <div className="loading">
         <div className="brand-mark">
           <img src="/logo.png" alt="JobNester" width={32} height={32} />
         </div>
-        <span>Preparing your workspace…</span>
+        <span>
+          {authGate === "need-sign-in"
+            ? "Redirecting to sign in…"
+            : "Preparing your workspace…"}
+        </span>
       </div>
     );
   if (!authenticated)
     return (
-      <main className="auth-page">
-        <div className="auth-box">
+      <main className="auth-recover">
+        <div className="auth-recover-card">
           <div className="brand">
             <span className="brand-mark">
               <img src="/logo.png" alt="" width={32} height={32} />
             </span>
             JobNester<span className="ai-tag">AI</span>
           </div>
-          <Badge tone="purple">YOUR NEXT CHAPTER</Badge>
           <h1>
-            A more intentional
-            <br />
-            way to find your next role.
+            {authGate === "session"
+              ? "Session needs a refresh"
+              : "Reconnecting your workspace"}
           </h1>
           <p>
-            One private workspace for opportunities, tailored CVs, and every
-            step toward your next offer.
+            {loadError ||
+              (authGate === "session"
+                ? "Clerk is signed in, but the API rejected the session. Retry or sign in again."
+                : "The API is temporarily unreachable. Retrying automatically.")}
           </p>
-          <LoginControl />
+          <div className="auth-recover-actions">
+            <Button onClick={() => void load()}>
+              <RefreshCw size={15} />
+              Try again
+            </Button>
+            {authGate === "session" ? (
+              <LoginControl label="Sign in again" />
+            ) : (
+              <a className="btn secondary" href="/sign-in">
+                Open sign-in
+              </a>
+            )}
+            <LogoutControl />
+          </div>
           <AccountControl />
-          <small>
-            <ShieldCheck size={14} />
-            Private access · Owner account only
-          </small>
-          <button className="text-button" onClick={load}>
-            Retry connection
-          </button>
+          <p className="fine-print">Retrying automatically in a few seconds.</p>
         </div>
       </main>
     );
@@ -1781,6 +1859,54 @@ function ProfileForm({
         />
         I need visa sponsorship for relocation
       </label>
+      <div className="section-heading">
+        <h3>Remembered answers</h3>
+        {(p.answerMemory?.length || 0) > 0 && (
+          <button
+            className="text-button"
+            type="button"
+            onClick={() => setP({ ...p, answerMemory: [] })}
+          >
+            Clear all
+          </button>
+        )}
+      </div>
+      <p className="fine-print">
+        Learned from apply forms you fill (visa, agreements, custom questions).
+        Reused on the next application. Voluntary EEO answers are never stored.
+      </p>
+      {(p.answerMemory?.length || 0) === 0 ? (
+        <p className="fine-print">
+          No remembered answers yet. Fill an apply form and mark it Applied (or
+          submit) once to seed memory.
+        </p>
+      ) : (
+        <ul className="remembered-answers">
+          {(p.answerMemory || []).map((item) => (
+            <li key={item.key} className="remembered-answer">
+              <div>
+                <strong>{item.label}</strong>
+                <span>{item.value}</span>
+              </div>
+              <button
+                className="text-button"
+                type="button"
+                aria-label={`Remove ${item.label}`}
+                onClick={() =>
+                  setP({
+                    ...p,
+                    answerMemory: (p.answerMemory || []).filter(
+                      (x) => x.key !== item.key,
+                    ),
+                  })
+                }
+              >
+                <X size={14} />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
       <Field
         label="Your skills"
         hint="Comma separated. Include only skills you can substantiate."

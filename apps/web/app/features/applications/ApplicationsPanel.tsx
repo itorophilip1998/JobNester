@@ -5,6 +5,7 @@ import {
   ArrowUpRight,
   BriefcaseBusiness,
   CalendarDays,
+  CheckCircle2,
   ExternalLink,
   MapPin,
   MessageSquare,
@@ -20,12 +21,19 @@ import {
   type Stage,
 } from "@jobnester/core";
 import { Badge, Button, Empty } from "../../ui/primitives";
+import {
+  applyLinkDataAttrs,
+  applyQueueFrom,
+  handoffApplyToExtension,
+  type ApplyHandoff,
+} from "../../extension-detect";
 
 export { ApplicationForm } from "./ApplicationForm";
 
 /** Primary pipeline buckets shown as hub cards. */
 export const APPLICATION_HUB_STAGES = [
   "Saved",
+  "Applied",
   "Interviewing",
   "Offer",
 ] as const satisfies readonly Stage[];
@@ -39,6 +47,10 @@ const HUB_META: Record<
   Saved: {
     blurb: "Roles you’ve bookmarked and are getting ready to apply.",
     icon: BriefcaseBusiness,
+  },
+  Applied: {
+    blurb: "Applications already submitted — skip these when applying again.",
+    icon: CheckCircle2,
   },
   Interviewing: {
     blurb: "Active conversations and interview loops in progress.",
@@ -125,6 +137,21 @@ export function ApplicationsPanel({
         .includes(q);
     });
   }, [rows, stageFilter, query]);
+
+  const applyReady: ApplyHandoff[] = useMemo(
+    () =>
+      listRows
+        .filter(({ app }) => app.studioDraftId && app.stage === "Saved")
+        .map(({ app, job }) => ({
+          url: job.url,
+          draftId: app.studioDraftId,
+          jobId: job.id,
+          title: job.title,
+          company: job.company,
+        })),
+    [listRows],
+  );
+  const nextApply = applyReady[0];
 
   function openHub(stage: Stage) {
     setHubStage(stage);
@@ -245,6 +272,36 @@ export function ApplicationsPanel({
         {listRows.length} role{listRows.length === 1 ? "" : "s"}
         {stageFilter === "All" ? "" : ` · ${stageFilter}`}
       </p>
+      {nextApply && (hubStage === "Saved" || stageFilter === "Saved") && (
+        <div className="app-apply-queue">
+          <div>
+            <strong>
+              Apply queue · {applyReady.length} resume
+              {applyReady.length === 1 ? "" : "s"} ready
+            </strong>
+            <p>
+              {nextApply.title} · {nextApply.company}. Click Apply, submit, then
+              Next.
+            </p>
+          </div>
+          <a
+            className="app-job-card-apply"
+            href={nextApply.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            {...applyLinkDataAttrs(nextApply)}
+            onClick={() =>
+              handoffApplyToExtension({
+                ...nextApply,
+                autoFill: true,
+                queue: applyQueueFrom(applyReady, nextApply.url),
+              })
+            }
+          >
+            <ExternalLink size={12} aria-hidden="true" /> Apply next
+          </a>
+        </div>
+      )}
       {listRows.length ? (
         <div className="app-job-grid">
           {listRows.map(({ app, job }) => (
@@ -284,16 +341,65 @@ export function ApplicationsPanel({
                   <ArrowUpRight size={14} aria-hidden="true" />
                 </div>
               </button>
-              {app.studioDraftId ? (
+              <div className="app-job-card-links">
                 <a
-                  className="app-job-card-resume"
-                  href={`/studio?draft=${encodeURIComponent(app.studioDraftId)}`}
+                  className={
+                    app.stage === "Applied"
+                      ? "app-job-card-resume"
+                      : app.studioDraftId
+                        ? "app-job-card-apply"
+                        : "app-job-card-resume"
+                  }
+                  href={job.url}
                   target="_blank"
                   rel="noopener noreferrer"
+                  {...applyLinkDataAttrs({
+                    url: job.url,
+                    draftId: app.studioDraftId,
+                    jobId: job.id,
+                    title: job.title,
+                    company: job.company,
+                    autoFill: !!app.studioDraftId && app.stage !== "Applied",
+                  })}
+                  onClick={(event) => {
+                    if (app.stage === "Applied") {
+                      const ok = window.confirm(
+                        `You already applied to ${job.title} at ${job.company}. Open the apply page again anyway?`,
+                      );
+                      if (!ok) {
+                        event.preventDefault();
+                        return;
+                      }
+                    }
+                    handoffApplyToExtension({
+                      url: job.url,
+                      draftId: app.studioDraftId,
+                      jobId: job.id,
+                      title: job.title,
+                      company: job.company,
+                      autoFill: !!app.studioDraftId && app.stage !== "Applied",
+                      queue: applyQueueFrom(applyReady, job.url),
+                    });
+                  }}
                 >
-                  <ExternalLink size={12} aria-hidden="true" /> View resume
+                  <ExternalLink size={12} aria-hidden="true" />{" "}
+                  {app.stage === "Applied"
+                    ? "Applied · open again"
+                    : app.studioDraftId
+                      ? "Apply"
+                      : "Open apply"}
                 </a>
-              ) : null}
+                {app.studioDraftId ? (
+                  <a
+                    className="app-job-card-resume"
+                    href={`/studio?draft=${encodeURIComponent(app.studioDraftId)}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    <ExternalLink size={12} aria-hidden="true" /> View resume
+                  </a>
+                ) : null}
+              </div>
             </article>
           ))}
         </div>

@@ -567,9 +567,9 @@ export function ResumeStudio({
     }
   }
 
-  async function sendChatEdit() {
+  async function sendChatEdit(override?: string) {
     if (!activeDraft) return;
-    const message = chatInput.trim();
+    const message = (override ?? chatInput).trim();
     if (message.length < 2) {
       setError("Enter an edit instruction.");
       return;
@@ -577,7 +577,7 @@ export function ResumeStudio({
     setChatBusy(true);
     setError("");
     setChatLog((log) => [...log, { role: "user", text: message }]);
-    setChatInput("");
+    if (!override) setChatInput("");
     try {
       const result = await act("studio.editChat", {
         draftId: activeDraft.id,
@@ -1066,6 +1066,20 @@ export function ResumeStudio({
                   <strong>{atsFit.score}%</strong>
                   <span>ATS match vs JD</span>
                 </div>
+                {activeDraft && atsFit.score < 90 && (
+                  <Button
+                    small
+                    disabled={chatBusy}
+                    onClick={() =>
+                      void sendChatEdit(
+                        "Regenerate this tailored resume for the job description. Strengthen ATS keyword coverage in skills and recent experience without inventing employers, titles, or dates. Keep the same overall structure.",
+                      )
+                    }
+                  >
+                    <Wand2 size={14} aria-hidden="true" />
+                    {chatBusy ? "Revamping…" : "Revamp for ATS"}
+                  </Button>
+                )}
               </div>
               <div className="studio-ats-cols">
                 <div>
