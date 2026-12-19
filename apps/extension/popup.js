@@ -203,19 +203,63 @@ async function load() {
   populateFromAutofill(res.data, { fromPending: !!draftId || !!res.data?.draft });
 }
 
+function jobUrlIdentityKeys(raw) {
+  try {
+    const u = new URL(String(raw || "").trim());
+    const host = u.hostname.replace(/^www\./i, "").toLowerCase();
+    const path = u.pathname.replace(/\/+$/, "") || "/";
+    const keys = new Set();
+    const addNum = (value) => {
+      const id = String(value || "").trim();
+      if (/^\d{5,}$/.test(id)) keys.add(`num:${id}`);
+    };
+    for (const [key, value] of u.searchParams.entries()) {
+      if (/^(id|job_?id|gh_jid|jid|lid|requisition_?id)$/i.test(key)) addNum(value);
+    }
+    for (const pattern of [
+      /\/jobs\/(\d{5,})(?:\/|$)/i,
+      /\/listing\/(\d{5,})(?:\/|$)/i,
+      /\/job\/(\d{5,})(?:\/|$)/i,
+    ]) {
+      const match = path.match(pattern);
+      if (match?.[1]) addNum(match[1]);
+    }
+    const parts = host.split(".").filter(Boolean);
+    const root =
+      parts.length >= 2
+        ? parts[parts.length - 2] === "co" && parts.length >= 3
+          ? parts[parts.length - 3]
+          : parts[parts.length - 2]
+        : host;
+    if (root) keys.add(`root:${root}`);
+    return [...keys];
+  } catch {
+    return [];
+  }
+}
+
 function urlsLooselyMatch(a, b) {
   if (!a || !b) return false;
   try {
     const ua = new URL(a);
     const ub = new URL(b);
-    if (ua.hostname.replace(/^www\./, "") !== ub.hostname.replace(/^www\./, ""))
-      return false;
-    const pa = ua.pathname.replace(/\/$/, "");
-    const pb = ub.pathname.replace(/\/$/, "");
-    return pa === pb || pa.startsWith(pb) || pb.startsWith(pa);
+    const ha = ua.hostname.replace(/^www\./i, "").toLowerCase();
+    const hb = ub.hostname.replace(/^www\./i, "").toLowerCase();
+    const pa = ua.pathname.replace(/\/+$/, "");
+    const pb = ub.pathname.replace(/\/+$/, "");
+    if (ha === hb && (pa === pb || pa.startsWith(pb) || pb.startsWith(pa)))
+      return true;
   } catch {
-    return a.includes(b) || b.includes(a);
+    /* fall through */
   }
+  const ka = jobUrlIdentityKeys(a);
+  const kb = jobUrlIdentityKeys(b);
+  const setB = new Set(kb);
+  const shared = ka.filter((k) => k.startsWith("num:") && setB.has(k));
+  if (!shared.length) return false;
+  const rootA = ka.find((k) => k.startsWith("root:"));
+  const rootB = kb.find((k) => k.startsWith("root:"));
+  return !!(rootA && rootB && rootA === rootB) || shared.some((k) => Number(k.slice(4)) >= 10000);
 }
 
 function truncate(s, n) {
