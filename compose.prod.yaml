@@ -1,0 +1,58 @@
+# Production overlay: Caddy is the only public entry. App ports stay loopback.
+# Use with: docker compose -f compose.yaml -f compose.prod.yaml --profile https
+
+services:
+  backup:
+    image: postgres:16-alpine
+    profiles: ["https"]
+    restart: unless-stopped
+    environment:
+      PGHOST: db
+      PGUSER: jobnester
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      PGDATABASE: jobnester
+    volumes:
+      - ./backup:/backups
+    depends_on:
+      api:
+        condition: service_healthy
+    command:
+      [
+        "sh",
+        "-ec",
+        "set -o pipefail; mkdir -p /backups; while true; do name=/backups/jobnester-$$(date -u +%Y%m%dT%H%M%SZ).sql.gz; pg_dump --no-owner | gzip > $$name.partial; mv $$name.partial $$name; find /backups -maxdepth 1 -name 'jobnester-*.sql.gz' -type f | sort -r | tail -n +31 | while read -r old; do rm -f \"$$old\"; done; touch /backups/last-success; sleep 86400; done",
+      ]
+
+  caddy:
+    image: caddy:2.11.9-alpine
+    profiles: ["https"]
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN:-}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+      PUBLIC_IPV4: ${PUBLIC_IPV4:-167.233.93.44}
+      PUBLIC_IPV6: ${PUBLIC_IPV6:-2a01:4f8:1c19:8352::1}
+      CADDY_ADAPTER: ${CADDY_ADAPTER-caddyfile}
+    command:
+      [
+        "sh",
+        "-c",
+        "caddy run --config /etc/caddy/config $${CADDY_ADAPTER:+--adapter $$CADDY_ADAPTER}",
+      ]
+    volumes:
+      - ${CADDYFILE:-./deploy/Caddyfile.ip}:/etc/caddy/config:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      web:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+
+volumes:
+  caddy_data:
+  caddy_config:

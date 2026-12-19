@@ -10,6 +10,8 @@ node_modules
 .openai
 playwright-report
 test-results
+backup
+deploy/caddy.ip.generated.json
 **/.venv
 **/__pycache__
 **/*.pyc
