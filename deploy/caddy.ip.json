@@ -1,0 +1,85 @@
+{
+	"apps": {
+		"tls": {
+			"certificates": {
+				"automate": ["PUBLIC_IPV4_PLACEHOLDER", "PUBLIC_IPV6_PLACEHOLDER"]
+			},
+			"automation": {
+				"policies": [
+					{
+						"subjects": ["PUBLIC_IPV4_PLACEHOLDER", "PUBLIC_IPV6_PLACEHOLDER"],
+						"issuers": [
+							{
+								"module": "acme",
+								"email": "ACME_EMAIL_PLACEHOLDER",
+								"profile": "shortlived",
+								"challenges": {
+									"tls-alpn": {
+										"disabled": true
+									}
+								}
+							}
+						]
+					}
+				]
+			}
+		},
+		"http": {
+			"servers": {
+				"https": {
+					"listen": [":443"],
+					"tls_connection_policies": [
+						{
+							"default_sni": "PUBLIC_IPV4_PLACEHOLDER"
+						}
+					],
+					"routes": [
+						{
+							"match": [
+								{
+									"path": ["/api*"]
+								}
+							],
+							"handle": [
+								{
+									"handler": "reverse_proxy",
+									"upstreams": [{ "dial": "api:4000" }]
+								}
+							]
+						},
+						{
+							"handle": [
+								{
+									"handler": "encode",
+									"encodings": {
+										"gzip": {}
+									}
+								},
+								{
+									"handler": "reverse_proxy",
+									"upstreams": [{ "dial": "web:3000" }]
+								}
+							]
+						}
+					]
+				},
+				"http": {
+					"listen": [":80"],
+					"routes": [
+						{
+							"handle": [
+								{
+									"handler": "static_response",
+									"status_code": 308,
+									"headers": {
+										"Location": ["https://{http.request.host}{http.request.uri}"]
+									}
+								}
+							]
+						}
+					]
+				}
+			}
+		}
+	}
+}

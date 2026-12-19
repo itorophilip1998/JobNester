@@ -5,11 +5,14 @@ dist/
 .env
 .env.*
 !.env.example
+!.env.production.example
 *.tsbuildinfo
 *.log
 .DS_Store
 playwright-report/
 test-results/
+backup/
+deploy/caddy.ip.generated.json
 .venv/
 __pycache__/
 *.pyc

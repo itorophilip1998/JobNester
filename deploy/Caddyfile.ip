@@ -1,0 +1,35 @@
+# Public IP HTTPS until DOMAIN is set.
+# Let's Encrypt IP certificates require the shortlived profile and HTTP-01.
+# Same routing as the domain Caddyfile: /api → api:4000, everything else → web:3000.
+
+{
+	email {$ACME_EMAIL}
+	default_sni {$PUBLIC_IPV4}
+}
+
+(jobnester) {
+	encode gzip
+
+	handle /api* {
+		reverse_proxy api:4000
+	}
+
+	handle {
+		reverse_proxy web:3000
+	}
+
+	tls {
+		issuer acme {
+			profile shortlived
+			disable_tlsalpn_challenge
+		}
+	}
+}
+
+{$PUBLIC_IPV4} {
+	import jobnester
+}
+
+[{$PUBLIC_IPV6}] {
+	import jobnester
+}
