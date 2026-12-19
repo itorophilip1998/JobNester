@@ -7,6 +7,10 @@ import {
   Query,
 } from "@nestjs/common";
 import type { Portfolio, Profile } from "@jobnester/core";
+import {
+  jobUrlIdentityKeys,
+  urlsReferToSameJob,
+} from "@jobnester/core";
 import { db } from "../../common/prisma.js";
 import { apiOrigin } from "../../config/index.js";
 import { AppService } from "../workspace/workspace.service.js";
@@ -24,6 +28,12 @@ function normalizeApplyUrl(raw: string) {
   } catch {
     return raw.trim().replace(/\/$/, "");
   }
+}
+
+function numericJobIds(raw: string) {
+  return jobUrlIdentityKeys(raw)
+    .filter((key) => key.startsWith("num:"))
+    .map((key) => key.slice(4));
 }
 
 function withHttps(raw: string) {
@@ -66,23 +76,6 @@ function extractContacts(text: string) {
   };
 }
 
-function urlsMatch(a: string, b: string) {
-  const na = normalizeApplyUrl(a);
-  const nb = normalizeApplyUrl(b);
-  if (na === nb) return true;
-  try {
-    const ua = new URL(na);
-    const ub = new URL(nb);
-    if (ua.hostname.replace(/^www\./, "") !== ub.hostname.replace(/^www\./, ""))
-      return false;
-    const pa = ua.pathname.replace(/\/$/, "");
-    const pb = ub.pathname.replace(/\/$/, "");
-    return pa === pb || pa.startsWith(pb) || pb.startsWith(pa);
-  } catch {
-    return na.includes(nb) || nb.includes(na);
-  }
-}
-
 @Controller("api/extension")
 export class ExtensionController {
   constructor(@Inject(AppService) private readonly workspace: AppService) {}
@@ -96,28 +89,40 @@ export class ExtensionController {
     const profile = owner.profile as unknown as Profile;
     const portfolio = owner.portfolioDraft as unknown as Portfolio;
 
+    const jobInclude = {
+      application: true,
+      studioDrafts: { orderBy: { updatedAt: "desc" as const }, take: 8 },
+    };
+
     let job =
       url?.trim()
         ? await db.job.findFirst({
             where: { url: normalizeApplyUrl(url) },
-            include: {
-              application: true,
-              studioDrafts: { orderBy: { updatedAt: "desc" }, take: 8 },
-            },
+            include: jobInclude,
           })
         : null;
 
     if (!job && url?.trim()) {
+      const ids = numericJobIds(url);
+      const idFilters = ids.flatMap((id) => [
+        { url: { contains: id } },
+        { studioDrafts: { some: { jdUrl: { contains: id } } } },
+      ]);
       const candidates = await db.job.findMany({
-        where: { active: true },
-        include: {
-          application: true,
-          studioDrafts: { orderBy: { updatedAt: "desc" }, take: 8 },
+        where: {
+          active: true,
+          ...(idFilters.length ? { OR: idFilters } : {}),
         },
+        include: jobInclude,
         orderBy: { updatedAt: "desc" },
-        take: 200,
+        take: idFilters.length ? 50 : 200,
       });
-      job = candidates.find((row) => urlsMatch(row.url, url)) || null;
+      job =
+        candidates.find(
+          (row) =>
+            urlsReferToSameJob(row.url, url) ||
+            row.studioDrafts.some((d) => urlsReferToSameJob(d.jdUrl, url)),
+        ) || null;
     }
 
     let draft = draftId?.trim()
@@ -125,6 +130,26 @@ export class ExtensionController {
       : null;
 
     if (!draft && job?.studioDrafts?.length) draft = job.studioDrafts[0];
+
+    // Last resort: draft saved against a listing URL while the tab is on apply.
+    if (!draft && !job && url?.trim()) {
+      const ids = numericJobIds(url);
+      const drafts = await db.studioDraft.findMany({
+        where: ids.length
+          ? { OR: ids.map((id) => ({ jdUrl: { contains: id } })) }
+          : undefined,
+        orderBy: { updatedAt: "desc" },
+        take: 40,
+      });
+      draft =
+        drafts.find((row) => urlsReferToSameJob(row.jdUrl, url)) || null;
+      if (draft?.jobId) {
+        job = await db.job.findUnique({
+          where: { id: draft.jobId },
+          include: jobInclude,
+        });
+      }
+    }
 
     if (!draft && !job)
       throw new NotFoundException(

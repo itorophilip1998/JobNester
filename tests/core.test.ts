@@ -524,6 +524,34 @@ test("PDF resume layout removes imported page labels and preserves list numberin
   assert.deepEqual(blocks.slice(-2).map((block) => block.marker), ["1.", "2)"]);
   assert.ok(blocks[5].runs.some((run) => run.bold && run.text === "Node.js"));
 });
+test("PDF resume layout splits career headings and inline role dates", () => {
+  const doc = structuredFromPlainText(
+    [
+      "Philip E. Itoro",
+      "Senior Backend Engineer",
+      "CAREER PROFILE Senior Full-Stack Engineer with 8+ years of experience.",
+      "improved costs by 20%. AREAS OF EXPERTISE",
+      "Frontend: React, TypeScript",
+      "PROFESSIONAL EXPERIENCE",
+      "Senior Full-Stack Engineer Apr 2025 – Present AI-Worx | Remote | Full-Time",
+      "• Built realtime APIs. Lead Engineer Dec 2024 – Apr 2025 AR-Worx | Remote | Contract",
+      "• Shipped workflows.",
+      "Philip E. Itoro | Full-Stack Engineering 1",
+    ].join("\n"),
+  );
+  const blocks = resumeLayout(doc);
+  const kinds = blocks.map((b) => [b.kind, runText(b.runs), b.right || ""]);
+  assert.ok(kinds.some(([k, t]) => k === "heading" && /CAREER PROFILE/i.test(t)));
+  assert.ok(kinds.some(([k, t]) => k === "heading" && /AREAS OF EXPERTISE/i.test(t)));
+  assert.ok(kinds.some(([k, t]) => k === "heading" && /PROFESSIONAL EXPERIENCE/i.test(t)));
+  const roles = blocks.filter((b) => b.kind === "role");
+  assert.equal(roles.length, 2);
+  assert.equal(roles[0]?.right, "Apr 2025 – Present");
+  assert.match(runText(roles[0]!.runs), /Senior Full-Stack Engineer/);
+  assert.equal(roles[1]?.right, "Dec 2024 – Apr 2025");
+  assert.ok(blocks.some((b) => b.kind === "employer" && /AI-Worx/i.test(runText(b.runs))));
+  assert.ok(!blocks.some((b) => /Full-Stack Engineering 1/i.test(runText(b.runs))));
+});
 test("emptyState includes resume library fields", () => {
   const s = emptyState();
   assert.ok(Array.isArray(s.resumeLibrary));
